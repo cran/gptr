@@ -1,128 +1,281 @@
-# gptr: An R Interface with the ChatGPT API <a href='https://github.com/Broccolito/gptr'><img src='man/img/logo.png' align="right" height="140"/></a>
 
-Author: [Wanjun Gu](mailto:wanjun.gu@ucsf.edu)
+<!-- README.md is generated from README.Rmd by dev/release/precompute.R; edit README.Rmd. -->
 
-**gptr** is an R package that provides a convenient interface with the OpenAI ChatGPT API. It allows you to interact with ChatGPT, a powerful language model, for various natural language processing tasks.
+# gptr <picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Broccolito/gptr/main/man/figures/logo-dark.png"/><img src="https://raw.githubusercontent.com/Broccolito/gptr/main/man/figures/logo.png" align="right" width="120" height="139" alt="gptr logo"/></picture>
 
-The `gptr` R package makes talking to ChatGPT in R super easy. It helps researchers and data folks by simplifying the complicated stuff, like asking questions and getting answers. With `gptr`, you can use ChatGPT in R without any hassle, making it simpler for everyone to do cool things with language!
+gptr runs language model agents in your current R session. Agents can
+analyze objects already in memory and create R objects that you can
+inspect, reuse or modify.
+
+- **Work with live R objects.** Continue an analysis across prompts
+  using the same data and intermediate results.
+- **Use agents or typed decisions.** Conversational models return an
+  agent session; decision models return R vectors of logical answers,
+  labels or scores.
+- **Keep a record you can rerun.** Record agent calls and their executed
+  R code alongside your analysis, then replay the code with the required
+  inputs and packages.
 
 ## Installation
 
-You can install gptr directly from CRAN:
+gptr requires R 4.2 or later and has no compiled code. This README
+describes version 1.0.0.
 
-```R
+**Development version from GitHub:**
+
+``` r
+if (!requireNamespace("pak", quietly = TRUE)) install.packages("pak")
+pak::pak("Broccolito/gptr@main")
+```
+
+**Released version from CRAN:**
+
+``` r
 install.packages("gptr")
 ```
 
-Alternatively, you can install the most recent `gptr` package from GitHub using the `devtools` package. Make sure you have `devtools` installed:
+Choose one route. If `packageVersion("gptr")` is below 1.0.0, install
+from GitHub before following these examples. After installation, load
+the package:
 
-```R
-install.packages("devtools")
-```
-
-Then, install `gptr`:
-
-```R
-devtools::install_github("Broccolito/gptr")
-```
-
-## Usage
-
-### Setting up API Key
-
-Before using the package, set your OpenAI API key using the `Sys.setenv` function:
-
-```R
-Sys.setenv(OPENAI_API_KEY = "your_openai_api_key_here")
-```
-
-For more instructions on how to get an OpenAI API key, check out this website for instructions: https://www.maisieai.com/help/how-to-get-an-openai-api-key-for-chatgpt
-
-### Example Usage
-
-#### Get Response
-
-```R
+``` r
 library(gptr)
-
-# Example 1
-response1 <- get_response(user_input = "How to calculate the bonforoni corrected p values?")
-
-# Example 2
-response2 <- get_response(user_input = paste0("Based on this data.frame in R: \n\n",
-                                               dataframe_to_text(mtcars),
-                                               "\n\n which variables are correlated?"))
-
-# Example 3
-response3 <- get_response(user_input = "What are redox reactions?",
-                          system_specification = "You are a knowledgeable and helpful chemist who will answer any questions in German")
 ```
 
-##### Function output
+## Connect a model
 
-```R
-> response1 <- get_response(user_input = "How to calculate the bonforoni corrected p values?")
+Choose one of the following routes before running the analysis examples.
 
-To calculate the Bonferroni corrected p-values, follow these steps:
-...
-By applying the Bonferroni correction, you are adjusting the significance level for multiple comparisons in order to control the overall Type I error rate.
+**API key.** Put your provider's key in a private `.env` file. For
+example, the Anthropic route needs `ANTHROPIC_API_KEY`:
+
+``` r
+gptr_env("~/keys/.env")
+gptr_config(model = "anthropic/claude-sonnet-5-5", .scope = "user")
 ```
 
-```R
-> response2 <- get_response(user_input = paste0("Based on this data.frame in R: \n\n",
-+                                               dataframe_to_text(mtcars),
-+                                               "\n\n which variables are correlated?"))
+This saves the default model for future R sessions. Use
+`.scope = "session"` to limit a setting to the current R process.
+`gptr_providers()` lists configured routes.
 
-To determine the correlations between variables, you can use the `cor()` function in R. Here's an example code to calculate the correlation matrix:
-...
-The resulting correlation matrix `cor_mat` will show the correlations between all variable pairs. A value close to 1 indicates a strong positive correlation, a value close to -1 indicates a strong negative correlation, and a value close to 0 indicates no correlation.
+**Existing CLI login.** Install and sign in to Claude Code or Codex
+outside R, then open the chat:
+
+``` r
+peter()
 ```
 
-```R
-> response3 <- get_response(user_input = "What are redox reactions?",
-+                           system_specification = "You are a knowledgeable and helpful chemist who will answer any questions in German")
+With no default model set, the console offers the available CLI routes
+and saves your choice. Enter `/exit` to return to R. CLI sign-in is
+separate from API credentials.
 
-Redox-Reaktionen (Reduktions-Oxidations-Reaktionen) sind chemische Reaktionen, bei denen ein ElektronenÃ¼bergang zwischen den beteiligten chemischen Spezies stattfindet. Eine Substanz gibt Elektronen ab (Oxidation) und eine andere Substanz nimmt diese Elektronen auf (Reduktion). In einer Redox-Reaktion werden also gleichzeitig eine Oxidations- und eine Reduktionsreaktion durchgefÃ¼hrt. Dieser ElektronenÃ¼bergang ist eng mit einem Atom- oder IonenÃ¼bergang verbunden. Das bedeutet, dass ein Element oder Ion oxidiert wird, wÃ¤hrend ein anderes Element oder Ion reduziert wird. Redox-Reaktionen spielen eine wichtige Rolle in vielen Bereichen der Chemie, wie z.B. bei der Energiegewinnung, in Batterien, bei der Korrosion von Metallen und in der Biochemie.
+**Local Ollama model.** Start Ollama separately and install a chat model
+that supports tool calls. Select an installed model, for example:
+
+``` r
+gptr_config(model = "ollama/qwen3:1.7b", .scope = "session")
 ```
 
-Here is the general structure of the output list:
+gptr does not install Ollama or download models. Local-only Ollama
+inference is on by default; a workflow remains local only when every
+model and tool it uses is local.
 
-```R
-> str(response1)
-List of 7
- $ id                : chr "chatcmpl-8RTwikRlCHDf92mmYz7Ilmmku68sR"
- $ object            : chr "chat.completion"
- $ created           : int 1701560660
- $ model             : chr "gpt-3.5-turbo-0613"
- $ choices           :'data.frame':	1 obs. of  3 variables:
-  ..$ index        : int 0
-  ..$ message      :'data.frame':	1 obs. of  2 variables:
-  .. ..$ role   : chr "assistant"
-  .. ..$ content: chr "To calculate the Bonferroni corrected p-values, follow "| __truncated__
-  ..$ finish_reason: chr "stop"
- $ usage             :List of 3
-  ..$ prompt_tokens    : int 28
-  ..$ completion_tokens: int 238
-  ..$ total_tokens     : int 266
- $ system_fingerprint: NULL
+The first interactive use of a remote provider asks you to acknowledge
+the data it receives, including with `context = "none"`: project
+instructions and environment details still go. For unattended runs,
+review `?gptr_egress`, then save consent for the provider beforehand:
+
+``` r
+gptr_config(egress = utils::modifyList(gptr_config()$egress, list(anthropic = "ack")),
+            .scope = "user")
 ```
 
-#### DataFrame to Text
+Use the provider you selected; offline scripted models and local
+loopback routes remain exempt (Ollama only while local-only inference is
+on). See [Language
+models](https://broccolito.github.io/gptr/articles/language-models.html)
+for setup.
 
-```R
-# Example: Convert mtcars DataFrame to text
-dataframe_text <- dataframe_to_text(mtcars)
-print(dataframe_text)
+## Run an analysis
+
+With a model configured, ask for a task and continue the same agent
+session:
+
+``` r
+session = peter("Fit mpg on wt in mtcars and store the model as fit.", mtcars)
+session |> peter("Which cars have the largest residuals in fit?")
+session$text
+coef(fit)
 ```
 
-## Obtaining Your OpenAI API Key
+The pipe adds a turn to the same conversation and reuses `fit`. The
+returned objects have different roles:
 
-To utilize the `gptr` package, you must first obtain an API key from OpenAI. Begin by creating an account on the OpenAI website. Post registration, navigate to the API section from the dropdown menu under your account name. Request API access by following the prompts and agreeing to the terms. After approval, retrieve your API key from the "Your API Keys" section. Securely store this key by setting it as an environment variable in your R session using the code `Sys.setenv(OPENAI_API_KEY = "your_openai_api_key_here")`. Ensure responsible handling of your API key, keeping it private and seeking assistance from OpenAI support if needed. Now, you are set to explore natural language processing with `gptr`.
+| Object | What it contains |
+|----|----|
+| `session` | The agent conversation, status and usage, as a `gptr_session` |
+| `session$text` | The latest text answer |
+| `fit` | The fitted R model, available in your workspace |
 
-## Contribution
+`session$value` holds the most recent R result selected with
+`gptr_return()`; a turn that selects no result leaves that value
+unchanged.
 
-If you encounter any issues or have suggestions for improvement, feel free to contribute by opening an issue or a pull request on [GitHub](https://github.com/Broccolito/gptr). Alternatively, you can contact the [author](mailto:wanjun.gu@ucsf.edu) of this package. 
+At the console, agent code runs in your R workspace. R computes on the
+full objects, while the model receives size-limited descriptions,
+previews and tool output that may include data values. R's usual memory
+allocation and copy-on-modify rules apply. See [Execution
+model](https://broccolito.github.io/gptr/articles/execution-model.html)
+and [Data sent to
+providers](https://broccolito.github.io/gptr/reference/gptr_egress.html).
 
-## Useful GPT Prompts
+In the default `manual` mode, actions classified as read-only run
+directly and actions classified as changes ask for approval, unless a
+permission rule applies; an allow rule never approves a critical action.
+The check is advisory and provides no sandbox; see [Security
+considerations](https://broccolito.github.io/gptr/reference/gptr_security.html)
+or `?gptr_security` in R.
 
-For useful GPT prompts, check out: https://github.com/Broccolito/useful_gpt_prompts
+## Record and replay an analysis
+
+Choose a recording file before starting the calls you want to keep. This
+example records a new analysis using R's built-in `mtcars` data:
+
+``` r
+gptr_doc("analysis.R")
+session = peter("Fit mpg on wt in mtcars and store the model as fit.")
+session |> peter("Summarize the residuals in fit.")
+gptr_doc(FALSE)
+```
+
+gptr writes eligible top-level calls and their executed R code into
+`analysis.R`, with model and execution metadata. These are local files
+you can review and version with your analysis. In a new R session,
+replay the recorded code:
+
+``` r
+library(gptr)
+gptr_source("analysis.R", replay = "replay")
+```
+
+Replay makes no model calls. It executes the recorded R code, including
+its side effects, and requires that code's input data, files and
+packages.
+
+To ask the model again, use
+`gptr_source("analysis.R", replay = "live")`; `model =` picks your own
+model. The new run can produce different code or results.
+`gptr_export()` can turn an eligible recorded `.R` file into an ordinary
+R script.
+
+Recording also supports R Markdown, Quarto and Jupyter. See [Record,
+replay and
+export](https://broccolito.github.io/gptr/articles/script-as-history.html)
+for document setup, recording limits and export requirements.
+
+## Return typed decisions
+
+A decision model returns one answer per input: a logical value, a label
+selected with `choices`, or a numeric score defined by `levels`. The
+selected model type determines whether `peter()` returns a decision
+vector or an agent session.
+
+This example uses hosted Jev and requires `TYPESAFE_API_KEY`, which
+`gptr_env()` can load from your key file:
+
+``` r
+abstracts = c("We randomized 200 adults to drug or placebo.",
+              "We followed 5000 nurses for 20 years.")
+is_rct = peter("Is this a randomized trial?", abstracts, model = "jev")
+is_rct
+gptr_prob(is_rct)
+```
+
+`is_rct` is a logical vector. Here, `gptr_prob()` returns the model's
+probability of `TRUE` for each abstract. It does not establish the
+probability that a classification is correct.
+
+Local Clef and Clef Flash provide typed decisions through Ollama 0.35.1
+or later. gptr calls typed decision models **System 1** and
+conversational agents **System 2**. See [Typed
+decisions](https://broccolito.github.io/gptr/articles/system-one.html)
+for scores, uncertainty, calibration and a complete offline example.
+
+## A peter of your own
+
+`gptr_tailor()` builds a harness, a function you call exactly like
+`peter()`, with fixed arguments, your own hard rules and coaching (a
+note, skills, a review). `gptr_coach()` improves the coaching by running
+your task in separate R processes and keeps a change only when the new
+run passes gptr's checks and your `check`. Rules and coaching never
+loosen permission checks. A `gptr_coach()` call runs your task several
+times (4 runs and 3 coach sessions by default) and takes minutes.
+
+``` r
+auto_peter = gptr_tailor(peter, mode = "auto")
+slope_peter = gptr_coach("Regress mpg on wt in mtcars; store the slope as b.", mtcars,
+                         harness = auto_peter, check = function(r) is.numeric(r$objects$b))
+slope_peter("Regress mpg on hp in mtcars; store the slope as b.", mtcars)
+saveRDS(slope_peter, "slope_peter.rds")
+slope_peter = gptr_tailor(readRDS("slope_peter.rds"))  # load and check it in a later session
+```
+
+## Learn more
+
+Start with [Getting
+started](https://broccolito.github.io/gptr/articles/getting-started.html);
+its examples run offline with a scripted `gptr_fake_provider()`. With a
+CRAN install, open it in R with
+`vignette("getting-started", package = "gptr")`.
+
+- [Harnesses and
+  coaching](https://broccolito.github.io/gptr/articles/tailor-and-coach.html):
+  your own peter, improved by running your task.
+- [Interactive
+  console](https://broccolito.github.io/gptr/articles/interactive-console.html):
+  chat, commands and instructions sent while an agent works.
+- [Configuration](https://broccolito.github.io/gptr/articles/configuration.html):
+  defaults, scopes and permissions.
+- [Function
+  reference](https://broccolito.github.io/gptr/reference/index.html) and
+  [cheat sheet](https://broccolito.github.io/gptr/cheatsheet.html).
+
+## Why Peter?
+
+The name honors Peter Naur's work on readable language definitions and
+Peter Cathcart Wason's research with Jonathan Evans on reasoning. In
+Naur's spirit, gptr records sessions as runnable documents. System 1 and
+System 2 name software roles in gptr; they imply nothing about human
+cognition. See [Why
+Peter?](https://broccolito.github.io/gptr/articles/why-peter.html) for
+the history and sources.
+
+## Upgrading from gptr 0.7.0
+
+gptr 1.0.0 is a rewrite. `get_response()` and `dataframe_to_text()` were
+removed: use `peter("your prompt")$text` and pass a data frame to
+`peter()` as context. See
+[NEWS.md](https://github.com/Broccolito/gptr/blob/main/NEWS.md).
+
+## Installation troubleshooting
+
+If pak reports `Subprocess is busy or cannot start`, or loading gptr
+reports a missing or corrupt `gptr.rdb`, restart R and reinstall before
+loading the package. You can also install from GitHub with
+`remotes::install_github("Broccolito/gptr")` if remotes is installed.
+
+## License and acknowledgments
+
+gptr is licensed under the Apache License 2.0. Third-party notices are
+in
+[inst/COPYRIGHTS](https://github.com/Broccolito/gptr/blob/main/inst/COPYRIGHTS).
+
+gptr was inspired by Mario Zechner's 'pi' coding agent. The tool
+descriptions, edit guidelines and prompt-template grammar are derived
+from 'pi', the model catalog from models.dev and the secret patterns
+from gitleaks, and the System 1 emulation prompt follows TypeSafe AI's
+system-one-adapter-python. All four are MIT-licensed. Ideas came from
+'ellmer', 'tidyllm', 'btw' and 'mcptools', none of which gptr depends
+on. Anthropic, OpenAI, Google, TypeSafe AI, Ollama and the vendors of
+the command-line tools are third-party services; gptr is not affiliated
+with or endorsed by them.
