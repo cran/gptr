@@ -6,7 +6,9 @@
 #   * list and S4 images are defused before they are dropped (G7 variant v5);
 #   * user objects pass straight from get() into assign() or a leaf, never into a lasting frame.
 # While a pre-image is held, a value object cannot be modified in place without R duplicating it,
-# so "address changed" is an exact change detector (G7 section 2.3).
+# so "address changed" is an exact change detector (G7 section 2.3). A value a turn or a restore
+# leaves may share nothing with an image, so the 3-way rule compares fingerprints, which hold the
+# address and a sample of the values (D-369).
 
 #' Tell the object checkpointer how to capture an object
 #'
@@ -19,7 +21,7 @@
 #' unless the agent edits the object in place) and reports environments (including R6 and
 #' RefClass objects) and external pointers as not restorable (`"none"`). The `data.table` method
 #' returns a deep copy made with `data.table::copy()` (`"copy"`) when the agent's code is
-#' predicted to modify the table by reference (`:=`, `set*()`) and the table fits the budget.
+#' predicted to modify the table by reference (`:=`, `set*()`) and the table fits `undo.memory`.
 #' Packages add methods for their own classes with a delayed registration,
 #' `S3method(gptr::gptr_preimage, myclass)`; an R6 class can, for example, return
 #' `x$clone(deep = TRUE)` as `"copy"`. This generic is experimental.
@@ -28,7 +30,8 @@
 #' @param name The binding name (a string).
 #' @param ctx A list: `predicted`, what the agent's code is predicted to do to `name` (`"assign"`,
 #'   `"modify"`, `"byref"`, `"remove"` or `"none"`); `bytes`, the size of `x` in bytes (`NA` when
-#'   unknown); `budget`, the largest copy allowed, in bytes. When `ctx$dry` is `TRUE` the
+#'   unknown); `budget`, the largest copy allowed, in bytes (the setting `undo.memory`, see
+#'   [gptr_rewind()]). When `ctx$dry` is `TRUE` the
 #'   checkpointer only asks whether a capture is possible and a method must not copy.
 #' @param ... Unused; for methods.
 #' @return A list with `mode` (`"ref"`, `"copy"` or `"none"`), `reason` (a string explaining
@@ -56,7 +59,7 @@ gptr_preimage.default = function(x, name, ctx, ...) {
 gptr_preimage.data.table = function(x, name, ctx, ...) {
   if (!identical(ctx$predicted, "byref")) return(list(mode = "ref", reason = NULL, copy = NULL))
   if (!isTRUE(ctx$bytes <= ctx$budget)) {
-    return(list(mode = "none", reason = "data.table modified by reference, over the undo budget",
+    return(list(mode = "none", reason = "data.table modified by reference, larger than undo.memory",
                 copy = NULL))
   }
   if (!requireNamespace("data.table", quietly = TRUE)) {
@@ -86,9 +89,9 @@ ckpt_index_empty = function() {
              expect = character())
 }
 
-#' Add an index row (`role`: "pre" undo image, "redo" redo image, "mark" the address a value
-#' without an image left; `expect`: the address the binding must have for the row to apply, ""
-#' when absent, an image key while the value it expects lives only in that image)
+#' Add an index row (`role`: "pre" undo image, "redo" redo image, "mark" the fingerprint a value
+#' without an image left; `expect`: the fingerprint (ckpt_fp()) the binding must have for the row
+#' to apply, "" when absent, an image key while the value it expects lives only in that image)
 #' @noRd
 ckpt_index_add = function(store, key, frag, name, role, where = "memory", file = "",
                           bytes = NA_real_, turn = NA_integer_, expect = "") {
@@ -107,15 +110,15 @@ ckpt_index_find = function(store, frag, name, role) {
   if (length(i)) idx$key[max(i)] else NA_character_
 }
 
-#' Add a "mark" row: the address a created binding, or a removed one an undo brought back, left
+#' Add a "mark" row: the fingerprint a created binding, or a removed one an undo brought back, left
 #' @noRd
 ckpt_mark = function(store, frag, name, turn, expect) {
   ckpt_index_add(store, paste0("u", id_new("", 12L)), frag, name, "mark", where = "none",
                  turn = turn, expect = expect)
 }
 
-#' Rows of `name` that expect `from` expect `to` instead: their value was restored at the new
-#' address `to`, or lives only in image `to` (a copy or a disk image; `from` may be reused)
+#' Rows of `name` that expect `from` expect `to` instead: their value was restored with the new
+#' fingerprint `to`, or lives only in image `to` (a copy or a disk image; `from` may be reused)
 #' @noRd
 ckpt_repoint = function(store, name, from, to) {
   store$index$expect[store$index$name == name & store$index$expect == from] = to
@@ -136,13 +139,21 @@ ckpt_addr = function(envir, name) {
   rlang::obj_address(get(name, envir = envir, inherits = FALSE))
 }
 
+#' Snapshot fingerprint of a binding (NA when absent), by env_snap_facts(), so a failing method
+#' gives the address; a leaf that never keeps the value
+#' @noRd
+ckpt_fp = function(envir, name) {
+  if (!exists(name, envir = envir, inherits = FALSE)) return(NA_character_)
+  env_snap_facts(list(envir = envir), name)$fp
+}
+
 #' Capture bindings by reference into the store; no copy is made
 #' @return df(name, key, address): the pending captures.
 #' @noRd
 ckpt_capture = function(store, envir, names) {
-  keys = character(length(names))
+  # one hash a call, not a binding; alphanumeric, as an image file's name must be
+  keys = sprintf("p%s%d", id_new("", 12L), seq_along(names))
   for (i in seq_along(names)) {
-    keys[i] = paste0("p", id_new("", 12L))
     assign(keys[i], get(names[i], envir = envir, inherits = FALSE), envir = store$slots)
   }
   addr = vapply(keys, \(k) ckpt_addr(store$slots, k), "", USE.NAMES = FALSE)
@@ -163,16 +174,6 @@ ckpt_write_image = function(file, envir, name) {
   invisible(file)
 }
 
-#' Eager disk image of a binding (a predicted in-place edit of a large object, G7 section 3.4)
-#' @return `list(key, file)`.
-#' @noRd
-ckpt_capture_disk = function(store, envir, name) {
-  k = paste0("d", id_new("", 12L))
-  f = ckpt_disk_file(store$dir, k)
-  ckpt_write_image(f, envir, name)
-  list(key = k, file = f)
-}
-
 #' Settle captures: release unchanged bindings with rm(), index the rest
 #' @return df(name, key, status ("unchanged", "changed", "removed"), pre_address, post_address
 #'   ("" when removed)).
@@ -186,48 +187,55 @@ ckpt_settle = function(store, envir, pending, frag = "", turn = NA_integer_) {
   rm(list = pending$key[status == "unchanged"], envir = store$slots)
   for (i in which(status != "unchanged")) {
     ckpt_index_add(store, pending$key[i], frag, pending$name[i], "pre", turn = turn,
-                   expect = post[i])
+                   expect = if (nzchar(post[i])) ckpt_fp(envir, pending$name[i]) else "")
   }
   data.frame(name = pending$name, key = pending$key, status = status,
              pre_address = pending$address, post_address = post)
 }
 
+#' Read a disk image through its connection, so R holds the object, not its bytes as well
+#' @noRd
+ckpt_read_image = function(file) {
+  con = file(file, "rb")
+  on.exit(close(con), add = TRUE)
+  unserialize(con)
+}
+
 #' Restore `name` from image `key` (memory or disk); the displaced value becomes a redo image
 #' held by reference. Callers apply the 3-way rule first (ckpt_expect_ok()).
-#' @return `list(ok, reason, redo, address)`.
+#' @return `list(ok, reason, redo, fp)`: `fp`, the restored binding's fingerprint.
 #' @noRd
 ckpt_restore = function(store, envir, name, key, frag = "", turn = NA_integer_) {
   i = match(key, store$index$key)
   if (is.na(i)) {
-    return(list(ok = FALSE, reason = "no pre-image", redo = NA_character_, address = NA_character_))
+    return(list(ok = FALSE, reason = "no pre-image", redo = NA_character_, fp = NA_character_))
   }
-  now = ckpt_addr(envir, name)
   f = store$index$file[i]
   disk = store$index$where[i] == "disk"
   if (disk && !file.exists(f)) {
     return(list(ok = FALSE, reason = "the disk image is missing", redo = NA_character_,
-                address = now))
+                fp = NA_character_))
   }
   redo = NA_character_
-  if (!is.na(now)) {
+  if (exists(name, envir = envir, inherits = FALSE)) {
     redo = paste0("r", id_new("", 12L))
     assign(redo, get(name, envir = envir, inherits = FALSE), envir = store$slots)
   }
   if (disk) {
-    assign(name, unserialize(readBin(f, "raw", file.size(f))), envir = envir)
+    assign(name, ckpt_read_image(f), envir = envir)
     unlink(f)
   } else {
     assign(name, get(key, envir = store$slots, inherits = FALSE), envir = envir)
     rm(list = key, envir = store$slots)
   }
   ckpt_index_remove(store, key)
-  addr = ckpt_addr(envir, name)
-  ckpt_repoint(store, name, key, addr)
+  fp = ckpt_fp(envir, name)
+  ckpt_repoint(store, name, key, fp)
   if (!is.na(redo)) {
-    ckpt_index_add(store, redo, frag, name, "redo", turn = turn, expect = addr,
+    ckpt_index_add(store, redo, frag, name, "redo", turn = turn, expect = fp,
                    bytes = ckpt_unshared_bytes(store, redo, envir, name))
   }
-  list(ok = TRUE, reason = NULL, redo = redo, address = addr)
+  list(ok = TRUE, reason = NULL, redo = redo, fp = fp)
 }
 
 #' Undo of a creation: unbind `name`, keep its value as a redo image
@@ -275,6 +283,7 @@ ckpt_defuse = function(store, key) {
 
 #' Spill a memory image to disk and defuse it; NULL when it cannot be written. Rows expecting its
 #' value expect its key, unless the binding in `envir` (the session home) still holds that value.
+#' The image's bytes become its file's size.
 #' @noRd
 ckpt_spill = function(store, key, envir) {
   i = match(key, store$index$key)
@@ -284,11 +293,12 @@ ckpt_spill = function(store, key, envir) {
     return(invisible(NULL))
   }
   nm = store$index$name[i]
-  addr = ckpt_addr(store$slots, key)
-  if (!identical(ckpt_addr(envir, nm), addr)) ckpt_repoint(store, nm, addr, key)
+  fp = ckpt_fp(store$slots, key)
+  if (!identical(ckpt_fp(envir, nm), fp)) ckpt_repoint(store, nm, fp, key)
   ckpt_defuse(store, key)
   store$index$where[i] = "disk"
   store$index$file[i] = f
+  store$index$bytes[i] = file.size(f)
   invisible(f)
 }
 
@@ -372,19 +382,23 @@ ckpt_spill_allowed = function() {
   !is.null(workspace_dir()) || gptr_has_human()
 }
 
-#' The object budgets (contract 3.1, options gptr.undo_*)
+#' The object undo limits: the fields of the setting `undo` (D-370), read once; a field a layer
+#' set to null takes its default
 #' @noRd
 ckpt_limits = function() {
-  list(capture_max = gptr_opt("undo_capture_max"), max_bytes = gptr_opt("undo_max_bytes"),
-       spill_max = gptr_opt("undo_spill_max"), turns = gptr_opt("undo_turns"))
+  lim = setting_get("undo")
+  f = c("capture_max", "memory", "disk", "turns")
+  stats::setNames(lapply(f, function(k) lim[[k]] %||% gptr_option_defaults[[paste0("undo.", k)]]),
+                  f)
 }
 
-#' Targets of R code for the checkpointers: P11's code_targets() reduced (contract 7.16, IC-31);
-#' code that cannot be analysed has the one `unknown` target
-#' @return `list(assign, modify, byref, remove, super, files, unknown, process)`, chr each.
+#' Targets of R code for the checkpointers and the size store: P11's code_targets() reduced
+#' (contract 7.16, IC-31); code that cannot be analysed has the one `unknown` target
+#' @return `list(assign, modify, byref, remove, super, files, unknown, process, inplace)`, chr each.
 #' @noRd
 ckpt_predict = function(code) {
-  fields = c("assign", "modify", "byref", "remove", "super", "files", "unknown", "process")
+  fields = c("assign", "modify", "byref", "remove", "super", "files", "unknown", "process",
+             "inplace")
   out = sapply(fields, function(f) character(), simplify = FALSE)
   if (!rlang::is_string(code)) return(out)
   tg = tryCatch(code_targets(code), error = function(e) list(parse_error = TRUE))
@@ -404,19 +418,24 @@ ckpt_predicted = function(names, tg) {
   out
 }
 
-#' The capture plan of each binding (G7 section 3.4 step 3): "ref", "copy", "disk", "none" (the
-#' gptr_preimage() method refused) or "skip" (over the budget). A missing argument (no size)
-#' counts 0 bytes.
+#' The one capture rule (D-368): every object up to undo.capture_max and every predicted target up
+#' to undo.memory is kept by reference ("ref"); "copy" and "none" are the gptr_preimage() method's;
+#' the rest is "skip", whose reason names the limit to raise. A missing argument (no size) counts 0
+#' bytes. `pm` is ckpt_preimage_modes()'s result.
+#' @return `list(how, reason)`.
 #' @noRd
-ckpt_capture_how = function(bytes, predicted, mode, spill_ok, lim) {
+ckpt_capture_how = function(bytes, predicted, pm, lim) {
   bytes[is.na(bytes)] = 0
-  over = bytes > lim$capture_max
-  how = ifelse(over, "skip", "ref")
-  how[over & predicted %in% c("assign", "remove") & bytes <= lim$max_bytes] = "ref"
-  how[over & predicted == "modify" & bytes <= lim$spill_max & spill_ok] = "disk"
-  how[mode == "copy"] = "copy"
-  how[mode == "none"] = "none"
-  how
+  how = ifelse(bytes <= lim$capture_max | (predicted != "none" & bytes <= lim$memory), "ref",
+               "skip")
+  how[pm$mode == "copy"] = "copy"
+  how[pm$mode == "none"] = "none"
+  reason = pm$reason
+  skip = how == "skip"
+  reason[skip] = ifelse(predicted[skip] == "none",
+                        "not predicted to change; larger than undo.capture_max",
+                        "larger than undo.memory")
+  list(how = how, reason = reason)
 }
 
 #' gptr_preimage() for every binding of a snapshot; "copy" results go straight into the store
@@ -430,7 +449,7 @@ ckpt_preimage_modes = function(store, envir, snap, pred, lim, dry = FALSE) {
   key = rep("", n)
   for (i in seq_len(n)) {
     pm = gptr_preimage(get(snap$name[i], envir = envir, inherits = FALSE), snap$name[i],
-                       list(predicted = pred[i], bytes = snap$bytes[i], budget = lim$max_bytes,
+                       list(predicted = pred[i], bytes = snap$bytes[i], budget = lim$memory,
                             dry = dry))
     if (pred[i] == "byref" && identical(pm$mode, "ref")) {
       pm = list(mode = "none", reason = "edited by reference")
@@ -461,80 +480,63 @@ ckpt_objects_before = function(ck, call, envir, turn = 1L) {
   store = ck$obj
   ckpt_obj_sweep(store)
   lim = ckpt_limits()
-  ck$snap = env_snapshot(envir, ck$snap)
-  full = ck$snap
+  full = env_snapshot(envir)
   snap = full[full$kind == "value", , drop = FALSE]
   tg = ckpt_predict(code)
   pred = ckpt_predicted(snap$name, tg)
   pm = ckpt_preimage_modes(store, envir, snap, pred, lim)
-  how = ckpt_capture_how(snap$bytes, pred, pm$mode, !is.null(store$dir), lim)
-  reason = pm$reason
-  reason[how == "skip"] = "over the undo budget"
+  cap = ckpt_capture_how(snap$bytes, pred, pm, lim)
   key = pm$key
-  refs = which(how == "ref")
+  refs = which(cap$how == "ref")
   key[refs] = ckpt_capture(store, envir, snap$name[refs])$key
-  for (j in which(how == "disk")) {
-    key[j] = tryCatch(ckpt_capture_disk(store, envir, snap$name[j])$key, error = function(e) "")
-    if (!nzchar(key[j])) {
-      how[j] = "skip"
-      reason[j] = "the disk image could not be written"
-    }
-  }
   list(frag = ckpt_frag_id(), turn = as.integer(turn), snap = snap,
-       others = full$name[full$kind != "value"], tg = tg, how = how, reason = reason, key = key,
-       pred = pred)
+       others = full$name[full$kind != "value"], tg = tg, how = cap$how, reason = cap$reason,
+       key = key, pred = pred)
 }
 
-#' A fragment row: names, classes, sizes and addresses, never a value (contract 4.6)
+#' A fragment row: names, classes, sizes and addresses, never a value (contract 4.6); `about`:
+#' the size is an estimate (D-356)
 #' @noRd
 ckpt_obj_row = function(name, status, how, class, bytes, pre, post, restorable, reason,
-                        image = "", where = "", held = NA) {
+                        image = "", where = "", held = NA, about = FALSE) {
   list(name = name, status = status, how = how, class = class, bytes = ckpt_json_num(bytes),
-       pre_address = pre, post_address = post, restorable = restorable, reason = reason,
-       image = image, where = where, held_bytes = ckpt_json_num(held))
+       about = about, pre_address = pre, post_address = post, restorable = restorable,
+       reason = reason, image = image, where = where, held_bytes = ckpt_json_num(held))
 }
 
-#' Settle binding i of the token after the call: a fragment row, or NULL when unchanged.
-#' ckpt_settle() has already released the unchanged "ref" captures and indexed the others.
+#' The fragment row of binding i of the token, changed by the call; `j` is its row in `post`, NA
+#' when removed. ckpt_settle() has already released the unchanged "ref" captures and indexed the
+#' others.
 #' @noRd
-ckpt_settle_row = function(store, envir, token, i, post) {
+ckpt_settle_row = function(store, envir, token, i, j, post) {
   s0 = token$snap[i, , drop = FALSE]
   nm = s0$name
   how = token$how[i]
   key = token$key[i]
-  j = match(nm, post$name)
   removed = is.na(j)
   now = if (removed) "" else post$address[j]
+  fp = if (removed) "" else post$fp[j]
   same = !removed && identical(now, s0$address)
-  changed = !same || !identical(post$fp[j], s0$fp)
-  # a held "ref" pre-image (never one of a by-reference edit) makes the address exact; others may
-  # change in place unseen (fingerprints sample), so every predicted target counts as changed
-  if (how != "ref") changed = changed || token$pred[i] != "none"
-  if (!changed) {
-    if (identical(how, "copy")) rm(list = key, envir = store$slots)
-    return(NULL)
-  }
   status = if (removed) "removed" else "changed"
   if (identical(how, "ref") && same) {
     return(ckpt_obj_row(nm, status, how, s0$class, s0$bytes, s0$address, now, FALSE,
-                        "modified by reference (the pre-image is the live object)"))
+                        "modified by reference (the pre-image is the live object)",
+                        about = s0$about))
   }
-  if (!how %in% c("ref", "copy", "disk")) {
+  if (!how %in% c("ref", "copy")) {
     return(ckpt_obj_row(nm, status, how, s0$class, s0$bytes, s0$address, now, FALSE,
-                        token$reason[i]))
+                        token$reason[i], about = s0$about))
   }
-  disk = identical(how, "disk")
-  held = if (disk) 0 else ckpt_unshared_bytes(store, key, envir, nm)
+  held = ckpt_unshared_bytes(store, key, envir, nm)
   if (identical(how, "ref")) {
     store$index$bytes[store$index$key == key] = held
   } else {
-    ckpt_repoint(store, nm, s0$address, key)
-    ckpt_index_add(store, key, token$frag, nm, "pre", where = if (disk) "disk" else "memory",
-                   file = if (disk) ckpt_disk_file(store$dir, key) else "",
-                   bytes = if (disk) s0$bytes else held, turn = token$turn, expect = now)
+    ckpt_repoint(store, nm, s0$fp, key)
+    ckpt_index_add(store, key, token$frag, nm, "pre", bytes = held, turn = token$turn,
+                   expect = fp)
   }
   ckpt_obj_row(nm, status, how, s0$class, s0$bytes, s0$address, now, TRUE, "", image = key,
-               where = if (disk) "disk" else "memory", held = held)
+               where = "memory", held = held, about = s0$about)
 }
 
 #' Objects checkpointer, after the call: settle every capture and build the JSON-able fragment
@@ -544,33 +546,51 @@ ckpt_objects_after = function(ck, call, envir, token) {
   if (is.null(token)) return(NULL)
   store = ck$obj
   snap = token$snap
-  ck$snap = env_snapshot(envir, ck$snap)
-  full = ck$snap
+  full = env_snapshot(envir)
   post = full[full$kind == "value", , drop = FALSE]
   refs = which(token$how == "ref")
   ckpt_settle(store, envir, data.frame(name = snap$name[refs], key = token$key[refs],
                                        address = snap$address[refs]),
               frag = token$frag, turn = token$turn)
+  j = match(snap$name, post$name)
+  # a held "ref" pre-image (never one of a by-reference edit) makes the address exact; others may
+  # change in place unseen (fingerprints sample), so every predicted target counts as changed
+  changed = is.na(j) | !env_same(snap$address, post$address[j]) |
+    !env_same(snap$fp, post$fp[j]) | (token$how != "ref" & token$pred != "none")
+  rm(list = token$key[!changed & token$how == "copy"], envir = store$slots)
   rows = list()
-  for (i in seq_len(nrow(snap))) {
-    row = ckpt_settle_row(store, envir, token, i, post)
-    if (!is.null(row)) rows[[length(rows) + 1L]] = row
+  for (i in which(changed)) {
+    rows[[length(rows) + 1L]] = ckpt_settle_row(store, envir, token, i, j[i], post)
   }
-  for (nm in setdiff(post$name, c(snap$name, token$others))) {
-    j = match(nm, post$name)
-    ckpt_mark(store, token$frag, nm, token$turn, post$address[j])
-    rows[[length(rows) + 1L]] = ckpt_obj_row(nm, "created", "created", post$class[j],
-                                             post$bytes[j], "", post$address[j], TRUE, "")
+  for (k in which(!post$name %in% c(snap$name, token$others))) {
+    nm = post$name[k]
+    ckpt_mark(store, token$frag, nm, token$turn, post$fp[k])
+    rows[[length(rows) + 1L]] = ckpt_obj_row(nm, "created", "created", post$class[k],
+                                             post$bytes[k], "", post$address[k], TRUE, "",
+                                             about = post$about[k])
   }
   pred = ckpt_predicted(token$others, token$tg)
-  for (k in seq_along(token$others)) {
-    gone = !token$others[k] %in% full$name
-    if (!gone && pred[k] == "none") next
-    rows[[length(rows) + 1L]] = ckpt_obj_row(token$others[k], if (gone) "removed" else "changed",
+  gone = !token$others %in% full$name
+  for (k in which(gone | pred != "none")) {
+    rows[[length(rows) + 1L]] = ckpt_obj_row(token$others[k],
+                                             if (gone[k]) "removed" else "changed",
                                              "none", "unknown", NA, "", "", FALSE,
                                              "a promise or an active binding (not captured)")
   }
+  ckpt_objects_budget(ck, token$turn, envir)
   if (!length(rows)) return(NULL)
+  # the rows say where the budget left their images
+  idx = store$index
+  img = vapply(rows, function(r) r$image, "")
+  at = match(img, idx$key)
+  for (k in which(nzchar(img) & !idx$where[at] %in% "memory")) {
+    rows[[k]]$held_bytes = 0
+    rows[[k]]$where = if (is.na(at[k])) "" else "disk"
+    if (is.na(at[k])) {
+      rows[[k]][c("restorable", "reason")] =
+        list(FALSE, "dropped to stay within undo.memory, undo.disk and undo.turns")
+    }
+  }
   list(id = token$frag, turn = token$turn, objects = rows)
 }
 
@@ -589,11 +609,12 @@ ckpt_objects_undo = function(ck, fragment, envir, force = FALSE, dry = FALSE) {
       out = ckpt_item(out, item, FALSE, paste0("not restored (", r$reason, ")"))
       next
     }
-    now = ckpt_addr(envir, nm)
     created = identical(r$status, "created")
     key = ckpt_index_find(store, frag, nm, if (created) "mark" else "pre")
-    # the index follows the value to the new address a restore from a copy or disk image gave it
+    # the index follows the value to the fingerprint a restore from a copy or disk image gave it;
+    # without a row (dropped by undo.turns, or another R process) the row's address is compared
     expect = if (is.na(key)) r$post_address else store$index$expect[match(key, store$index$key)]
+    now = if (is.na(key)) ckpt_addr(envir, nm) else ckpt_fp(envir, nm)
     if (created) {
       if (is.na(now)) {
         out = ckpt_item(out, item, TRUE, "already absent")
@@ -614,8 +635,9 @@ ckpt_objects_undo = function(ck, fragment, envir, force = FALSE, dry = FALSE) {
       ok = !is.null(store$dir) && grepl("^[[:alnum:]]+$", r$image)
       f = if (ok) ckpt_disk_file(store$dir, r$image) else ""
       if (!file.exists(f)) {
-        out = ckpt_item(out, item, FALSE, paste0("not restored (no pre-image: dropped over the ",
-                                                 "undo budget or made in another R process)"))
+        out = ckpt_item(out, item, FALSE, paste0("not restored (no pre-image: dropped to stay ",
+                                                 "within the undo limits, or made in another R ",
+                                                 "process)"))
         next
       }
       if (!force) {
@@ -635,7 +657,7 @@ ckpt_objects_undo = function(ck, fragment, envir, force = FALSE, dry = FALSE) {
       next
     }
     res = ckpt_restore(store, envir, nm, key, frag = frag, turn = turn)
-    if (res$ok && identical(r$status, "removed")) ckpt_mark(store, frag, nm, turn, res$address)
+    if (res$ok && identical(r$status, "removed")) ckpt_mark(store, frag, nm, turn, res$fp)
     out = ckpt_item(out, item, res$ok,
                     if (res$ok) "restored" else paste0("not restored (", res$reason, ")"))
   }
@@ -643,7 +665,7 @@ ckpt_objects_undo = function(ck, fragment, envir, force = FALSE, dry = FALSE) {
 }
 
 #' Redo one objects fragment, oldest row first: the mirror of ckpt_objects_undo(). The undo left
-#' a "redo" image (or, for a removal, a "mark") whose `expect` is the address it left behind.
+#' a "redo" image (or, for a removal, a "mark") whose `expect` is the fingerprint it left behind.
 #' @noRd
 ckpt_objects_redo = function(ck, fragment, envir, force = FALSE, dry = FALSE) {
   store = ck$obj
@@ -663,7 +685,7 @@ ckpt_objects_redo = function(ck, fragment, envir, force = FALSE, dry = FALSE) {
       out = ckpt_item(out, item, FALSE, "not redone (it was not undone in this R process)")
       next
     }
-    now = ckpt_addr(envir, nm)
+    now = ckpt_fp(envir, nm)
     if (!force && !ckpt_expect_ok(now, store$index$expect[match(key, store$index$key)])) {
       out = ckpt_item(out, item, FALSE, "conflict: changed after the undo (kept current)")
       next
@@ -677,7 +699,7 @@ ckpt_objects_redo = function(ck, fragment, envir, force = FALSE, dry = FALSE) {
       ckpt_index_remove(store, key)
     } else {
       res = ckpt_restore(store, envir, nm, key, frag = frag, turn = turn)
-      if (res$ok && identical(r$status, "created")) ckpt_mark(store, frag, nm, turn, res$address)
+      if (res$ok && identical(r$status, "created")) ckpt_mark(store, frag, nm, turn, res$fp)
     }
     # the value the redo displaced is the next undo's pre-image
     store$index$role[store$index$key %in% res$redo] = "pre"
@@ -688,7 +710,8 @@ ckpt_objects_redo = function(ck, fragment, envir, force = FALSE, dry = FALSE) {
   out
 }
 
-#' The 3-way rule (G7 section 3.6): does the binding's address `now` match `expect` ("" = absent)?
+#' The 3-way rule (G7 section 3.6, D-369): does the binding's fingerprint `now` match `expect` (""
+#' = absent)?
 #' @noRd
 ckpt_expect_ok = function(now, expect) {
   if (nzchar(expect)) identical(now, expect) else is.na(now)
@@ -709,7 +732,7 @@ ckpt_objects_notes = function(fragment) {
     } else {
       "overwritten"
     }
-    size = if (r$bytes < 0) "unknown size" else env_fmt_bytes(r$bytes)
+    size = if (r$bytes < 0) "unknown size" else env_fmt_bytes(r$bytes, isTRUE(r$about))
     out = c(out, paste0("note: ", r$name, " (", size, ") was ", verb,
                         " without an undo copy (", r$reason, ")."))
   }
@@ -724,9 +747,10 @@ ckpt_objects_describe = function(fragment) {
   }, "")
 }
 
-#' Enforce the in-memory budget at the end of a turn (G7 section 3.4 step 6, architecture 6.16):
-#' drop images older than gptr.undo_turns turns, then, while over gptr.undo_max_bytes, spill the
-#' largest image or, when it cannot be spilled, drop the oldest. `envir` is the session home.
+#' Enforce the undo limits after every call and at the end of a request (D-368): drop images
+#' older than undo.turns turns; while the memory images exceed undo.memory, spill the largest when
+#' it fits undo.disk, else drop the oldest, and measure the object's other memory images again;
+#' while the disk images exceed undo.disk, drop the oldest. `envir` is the session home.
 #' @noRd
 ckpt_objects_budget = function(ck, turn, envir) {
   store = ck$obj
@@ -735,11 +759,21 @@ ckpt_objects_budget = function(ck, turn, envir) {
   ckpt_drop(store, store$index$key[which(store$index$turn <= turn - lim$turns)])
   repeat {
     mem = store$index[store$index$where == "memory", , drop = FALSE]
-    if (sum(mem$bytes, na.rm = TRUE) <= lim$max_bytes) break
+    if (sum(mem$bytes, na.rm = TRUE) <= lim$memory) break
     big = which.max(mem$bytes)
-    if (mem$bytes[big] > lim$spill_max || is.null(ckpt_spill(store, mem$key[big], envir))) {
-      ckpt_drop(store, mem$key[1L])
-    }
+    spilled = mem$bytes[big] <= lim$disk && !is.null(ckpt_spill(store, mem$key[big], envir))
+    if (!spilled) ckpt_drop(store, mem$key[1L])
+    # another image of that object may now hold alone what the image gone shared with it
+    nm = mem$name[if (spilled) big else 1L]
+    i = which(store$index$name == nm & store$index$where == "memory")
+    store$index$bytes[i] = vapply(store$index$key[i], function(k) {
+      ckpt_unshared_bytes(store, k, envir, nm)
+    }, 0, USE.NAMES = FALSE)
+  }
+  repeat {
+    disk = store$index[store$index$where == "disk", , drop = FALSE]
+    if (sum(disk$bytes, na.rm = TRUE) <= lim$disk) break
+    ckpt_drop(store, disk$key[1L])
   }
   invisible(store$index)
 }
@@ -760,10 +794,14 @@ ckpt_note = function(call, run = NULL) {
   if (!is.environment(envir)) return(NULL)
   snap = env_snapshot(envir)
   snap = snap[snap$kind == "value", , drop = FALSE]
-  pred = ckpt_predicted(snap$name, ckpt_predict(code))
-  snap = snap[pred != "none", , drop = FALSE]
-  pred = pred[pred != "none"]
+  tg = ckpt_predict(code)
+  pred = ckpt_predicted(snap$name, tg)
   lim = ckpt_limits()
+  # code with unknown targets may change any binding, so also one too large to keep unpredicted
+  keep = pred != "none" | (length(tg$unknown) > 0L & !is.na(snap$bytes) &
+                             snap$bytes > lim$capture_max)
+  snap = snap[keep, , drop = FALSE]
+  pred = pred[keep]
   # objects are captured only with "on" and in the session home, never a function frame (R2)
   pm = if (identical(mode, "on") && identical(envir, session_home(run$shell))) {
     ckpt_preimage_modes(NULL, envir, snap, pred, lim, dry = TRUE)
@@ -771,11 +809,11 @@ ckpt_note = function(call, run = NULL) {
     list(mode = rep("none", nrow(snap)),
          reason = rep("objects are not checkpointed here", nrow(snap)))
   }
-  how = ckpt_capture_how(snap$bytes, pred, pm$mode, ckpt_spill_allowed(), lim)
-  bad = how %in% c("none", "skip")
+  cap = ckpt_capture_how(snap$bytes, pred, pm, lim)
+  bad = cap$how %in% c("none", "skip")
   if (!any(bad)) return(NULL)
-  size = vapply(snap$bytes[bad], env_fmt_bytes, "")
-  why = ifelse(how[bad] == "skip", paste0(size, ", over the undo budget"), pm$reason[bad])
+  size = mapply(env_fmt_bytes, snap$bytes[bad], snap$about[bad])
+  why = ifelse(cap$how[bad] == "skip", paste0(size, ", ", cap$reason[bad]), cap$reason[bad])
   paste0("cannot be undone: ", paste0(snap$name[bad], " (", why, ")", collapse = "; "))
 }
 

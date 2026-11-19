@@ -9,7 +9,7 @@
 ckpt_copy_prelude = c(
   "ns = asNamespace('gptr')",
   "for (fn in c('ckpt_obj_store', 'ckpt_capture', 'ckpt_settle', 'ckpt_restore', 'ckpt_drop',",
-  "             'ckpt_spill', 'ckpt_ck_new', 'ckpt_write_image', 'save_rds')) {",
+  "             'ckpt_spill', 'ckpt_ck_new', 'ckpt_write_image', 'ckpt_fp', 'save_rds')) {",
   "  assign(fn, get(fn, envir = ns))",
   "}")
 
@@ -154,6 +154,11 @@ test_that("user data is serialised without a sticky reference only with ascii = 
   ckpt_copy_check(ckpt_serialize_rows)
 })
 
+test_that("ckpt_fp(), the 3-way rule's fingerprint, is a leaf (R4, D-369)", {
+  ckpt_copy_check(list(list("ckpt_fp() of a binding", ckpt_copy_x,
+                            "invisible(ckpt_fp(globalenv(), 'x'))", "x[1] = 0", "x", 0L)))
+})
+
 # End-to-end rows (04 section 1.3: gptr_rewind() [R1][R6], gptr_preimage() [R4]). The child runs
 # the fake provider in its global environment, with replay off and a temporary project root,
 # so nothing touches the test process.
@@ -183,6 +188,16 @@ test_that("gptr_preimage() is a leaf (R4)", {
                  paste0("invisible(gptr_preimage(big, 'big', list(predicted = 'modify', ",
                         "bytes = 4e7, budget = 1e9)))"),
                  label = "gptr_preimage() default method")
+})
+
+test_that("a size kept in the size store leaves the object editable in place (R4, D-357)", {
+  ns = paste("ns = asNamespace('gptr'); env_snapshot = ns$env_snapshot; gptr_risk = ns$gptr_risk",
+             "env_size_of = ns$env_size_of", sep = "; ")
+  expect_no_copy(c("big = runif(5e6)", ns),
+                 c("invisible(env_snapshot(globalenv()))", "invisible(env_snapshot(globalenv()))",
+                   "invisible(gptr_risk('big = 1', envir = globalenv(), root = tempdir()))",
+                   "invisible(env_size_of(big, NULL, fresh = TRUE))"),
+                 label = "two snapshots, the gate and a dot fact through the size store")
 })
 
 test_that("gptr_checkpoints() reads only", {

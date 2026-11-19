@@ -22,7 +22,7 @@ test_that("the shipped risk tables have the contract columns and levels (contrac
 
 test_that("gptr's configuration exports and hooks are level 4 control rows (IC-53)", {
   tab = risk_table("functions")
-  control = c("gptr_config", "gptr_permissions", "gptr_trust", "gptr_init", "gptr_env",
+  control = c("gptr_config", "gptr_permissions", "gptr_init", "gptr_env",
               "gptr_register", "gptr_reload", "gptr_on", "gptr_mcp_add", "gptr_mcp_remove",
               "gptr_mcp_serve", "gptr_login", "gptr_logout", "gptr_doc", "gptr_resume",
               "gptr_fork", "gptr_steer", "gptr_cancel", "gptr_rewind")
@@ -587,6 +587,8 @@ test_that("18's blind spots and user methods get the amended levels (IC-54)", {
 test_that("gptr's own configuration is the control category, level 4 (IC-53, IC-54)", {
   root = local_project()
   control = c("gptr_permissions(allow = 'r(level<=3)')", "gptr_trust('.', TRUE)",
+              "gptr::gptr_trust(trust = FALSE)", "gptr_trust('.', flag)",
+              "lapply(dirs, gptr_trust)",
               "gptr_register(gptr_hook('permission_request', function(event, ctx) NULL))",
               "options(gptr.critical_guard = FALSE)", "Sys.setenv(GPTR_REPLAY = 'live')",
               "Sys.setenv(ANTHROPIC_API_KEY = 'x')", "Sys.unsetenv('GPTR_PROJECT_ROOT')",
@@ -604,6 +606,10 @@ test_that("gptr's own configuration is the control category, level 4 (IC-53, IC-
   }
   expect_identical(gptr_risk("gptr_cache()", root = root)$level, 0L)
   expect_identical(gptr_risk("gptr_scrub()", root = root)$level, 0L)
+  # reading the trust decision changes nothing (D-347)
+  for (code in c("print(gptr::gptr_trust('.'))", "gptr_trust(getwd(), NULL)")) {
+    expect_identical(gptr_risk(code, root = root)$level, 0L, label = code)
+  }
   expect_identical(gptr_risk("options(digits = 3)", root = root)$level, 2L)
   expect_identical(gptr_risk("writeLines('x', 'AGENTS.md')", root = root)$level, 3L)
 })
@@ -1337,6 +1343,10 @@ test_that("code_targets() reports the static targets of G7's walk without evalua
   t = code_targets(paste("dt[, b := a * 2]; data.table::set(dt2, 1L, 'a', 0);",
                          "setnames(dt3, 'a', 'b')"))
   expect_setequal(t$byref, c("dt", "dt2", "dt3"))
+  expect_setequal(t$inplace, c("[", ":=", "set", "setnames"))
+  t = code_targets("raw$t[[1]][, x := 1]; data.table::set(raw$t[[2]], j = 'y', value = 1)")
+  expect_identical(t$byref, character())
+  expect_setequal(t$inplace, c("[", ":=", "set"))
   t = code_targets("rm(a, 'b'); rm(list = c('c1', 'c2')); rm(list = ls())")
   expect_setequal(t$remove, c("a", "b", "c1", "c2"))
   expect_identical(t$unknown, "rm(list = ls())")
@@ -1363,7 +1373,7 @@ test_that("code_targets() lists every call with its package and line (IC-31)", {
   expect_identical(t$calls$package, c(NA, NA, NA, NA, "stats"))
   expect_identical(t$calls$line, c(1L, 2L, 2L, 3L, 3L))
   expect_named(code_targets("x"), c("assign", "modify", "byref", "remove", "super", "files",
-                                    "unknown", "process", "calls", "parse_error"))
+                                    "unknown", "process", "inplace", "calls", "parse_error"))
   expect_true(code_targets("not valid (")$parse_error)
 })
 
@@ -1778,6 +1788,34 @@ test_that("a name assign(), list2env() or eval() binds in local() is one outside
   for (code in c("local({ x = 1 })", paste0("local({ d = ", o, " })"))) {
     expect_identical(lv(code), 2L, label = code)
   }
+})
+
+test_that("a plain assignment in local()'s code binds in local()'s own environment (D-346)", {
+  root = local_project()
+  e = new.env(parent = globalenv())
+  e$x = data.frame(a = 1:3)
+  e$cfg = new.env()
+  for (code in c("local({ x = 5 })", "local({ x = nrow(x) * 2; x })",
+                 paste("base::local(if (TRUE) x", la, "1)"), "local(for (x in 1:2) NULL)",
+                 "with(x, local({ x = 5 }))")) {
+    r = gptr_risk(code, envir = e, root = root)
+    expect_false("object_write" %in% r$flagged$category, label = code)
+    expect_lte(r$level, 1L)
+    expect_false("x" %in% r$assigned, label = code)
+  }
+  expect_false("x" %in% code_targets("local({ x = 5 })")$assign)
+  # what reaches the caller's objects still does: <<-, assign(), a second argument, eval() with
+  # an environment, a replacement (an environment changes by reference), a local() the code or
+  # the session binds
+  for (code in c("local({ x <<- 5 })", "local({ assign('x', 5, envir = e) })",
+                 "local({ x = 5 }, envir = e)", "local({ eval(quote(x <- 5), e) })",
+                 "local({ cfg$a = 1 })", "local = function(code) code; local({ x = 5 })")) {
+    expect_match(gptr_risk(code, envir = e, root = root)$flagged$call,
+                 "(overwrites|modifies) `(x|cfg)`", all = FALSE, label = code)
+  }
+  e$local = function(code) code
+  expect_match(gptr_risk("local({ x = 5 })", envir = e, root = root)$flagged$call,
+               "overwrites `x`", fixed = TRUE, all = FALSE)
 })
 
 test_that("with_dir() and in_dir() leave R where it was (D-293)", {

@@ -122,7 +122,13 @@ to answer); \code{"deny"} returns a denial to the model.
 \item \code{gptr.critical_guard} (logical, \code{TRUE}): level-4 actions ask even in \code{auto} mode.
 \item \code{gptr.secret_guard} (logical, \code{TRUE}): reads of registered secrets ask even in \code{auto}
 mode; \link{gptr_security} lists the reads.
-\item \code{gptr.protect_size} (bytes, \code{1e8}): overwriting a larger object is a level-3 action.
+\item \code{gptr.protect_size} (bytes, \code{1e8}): overwriting a larger object is a level-3 action. Each
+version of an object is sized once and the size reused: after code you run between requests
+(at R's prompt once a request ran, a console \code{!} line, a notebook cell, a knitr chunk) the
+next check sizes what it overwrites again; an edit in place made otherwise, by a callback
+say, counts once the object is rebound or Peter's code changes it. An object with more than
+12.5 million strings is sized from a sample of them: an estimate, at or above its true size
+on average.
 \item \code{gptr.plan_handoff} (logical, \code{TRUE}): hand the plan a \code{plan} run proposes, once, to the next
 top-level \code{peter()} call from the same environment, within an hour and in another mode;
 another \code{peter()} call first, or a next call inside a loop or a run, discards it.
@@ -152,18 +158,28 @@ the skill and MCP tool catalogs.
 
 \itemize{
 \item \code{gptr.checkpoint} (character, \code{"on"}): \code{"on"}, \code{"files"} or \code{"off"}.
-\item \code{gptr.undo_capture_max} (bytes, \code{1e8}): objects up to this size are captured by reference
-before a change, even when the change was not predicted.
-\item \code{gptr.undo_max_bytes} (bytes, \code{1e9}): object images held in memory per session.
-\item \code{gptr.undo_spill_max} (bytes, \code{2e9}): the largest object image written to disk.
-\item \code{gptr.undo_turns} (integer, \code{20}): object images older than this many turns are dropped.
+\item \code{gptr.undo.capture_max} (bytes, \emph{settings}, \code{1e8}), the option layer of the setting
+\code{undo.capture_max} (see \code{\link[=gptr_rewind]{gptr_rewind()}}): every object up to this size is kept by reference
+before a call that runs R code.
+\item \code{gptr.undo.memory} (bytes, \emph{settings}, \code{1e9}), the option layer of \code{undo.memory}: an object
+the code is predicted to change is kept up to this size; the images of a session hold at
+most this many bytes in memory.
+\item \code{gptr.undo.disk} (bytes, \emph{settings}, \code{2e9}), the option layer of \code{undo.disk}: bytes of
+images spilled to disk per session.
+\item \code{gptr.undo.turns} (integer, \emph{settings}, \code{20}), the option layer of \code{undo.turns}: images
+older than this many turns are dropped.
 \item \code{gptr.checkpoint_disk_bytes} (bytes, \code{2e9}), \code{gptr.checkpoint_days} (days, \code{30}) and
 \code{gptr.checkpoint_turns} (integer, \code{100}): retention of the checkpoint store.
 \item \code{gptr.checkpoint_track_file_max} (bytes, \code{1e6}) and \code{gptr.checkpoint_track_total} (bytes,
-\code{1e8}): the per-file and total size of tracked project files.
+\code{1e8}): the largest file the first scan stores, and what one scan stores in all.
 \item \code{gptr.checkpoint_capture_max} (bytes, \code{5e7}): a larger changed file gets no stored copy.
-\item \code{gptr.checkpoint_scan_budget} (seconds, \code{0.25}): above this walk time the project is
-scanned once per turn.
+\item \code{gptr.checkpoint_scan_budget} (seconds, \code{0.25}): project scan time per request; past it,
+its calls back up the files they name and one scan at its end records the rest, edits you
+made to the project meanwhile included. An incomplete scan spends the budget at once.
+\item \code{gptr.checkpoint_scan_timeout} (seconds, \code{2}): the longest an automatic file scan runs.
+Scans inspect at most 2,000 entries and back up at most 256 files within the byte limits
+above. Incomplete scans are reported; unvisited files have no automatic undo coverage.
+Predicted write targets are backed up separately.
 \item \code{gptr.checkpoint_rng} (logical, \code{TRUE}): report changes of the random-number state in the
 rewind report (gptr never changes your random seed).
 \item \code{gptr.checkpoint_close_devices} (logical, \code{FALSE}): close graphics devices opened by an

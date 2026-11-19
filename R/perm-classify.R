@@ -2016,8 +2016,9 @@ risk_unknown_funs = c("load", "list2env", "attach", "eval", "evalq", "local", "w
 #'
 #' @param code R code: a character vector, a call or an expression.
 #' @param envir `NULL` or the environment the code would run in. When given, assignments to
-#'   existing bindings (of `envir` itself for a plain assignment evaluated in `envir`; for
-#'   `<<-`, `assign()`, replacement calls and an assignment inside `local()`, `with()` or
+#'   existing bindings (of `envir` itself for a plain assignment evaluated in `envir`; none for
+#'   one in the code of `local()` without `envir`, which binds in its own environment; for
+#'   `<<-`, `assign()`, replacement calls and an assignment inside `local(envir =)`, `with()` or
 #'   `within()` also of its enclosing environments up to the global environment) are
 #'   reported as overwrites with their size (the workspace's size rule in a leaf: each part
 #'   once, without code or shared environments; promises and active bindings are never forced)
@@ -2282,7 +2283,8 @@ risk_binding_info = function(name, envir, inherits) {
       if (isTRUE(rlang::env_binding_are_lazy(e, name))) {
         return(list(class = "<promise>", bytes = NA_real_))
       }
-      return(risk_binding_leaf(get(name, envir = e, inherits = FALSE), e))
+      return(risk_binding_leaf(get(name, envir = e, inherits = FALSE), e,
+                               env_snap_facts(list(envir = e), name)))
     }
     if (!inherits || identical(e, globalenv())) break
     e = parent.env(e)
@@ -2290,11 +2292,11 @@ risk_binding_info = function(name, envir, inherits) {
   NULL
 }
 
-#' Class and bytes of an object (the closure-free leaf; the workspace's size rule), and whether
-#' it is a harness
+#' Class and bytes of an object (the closure-free leaf; the workspace's size, walked again when
+#' volatile, D-357), and whether it is a harness
 #' @noRd
-risk_binding_leaf = function(obj, home) {
-  list(class = class(obj)[1L], bytes = env_snap_size(obj, home),
+risk_binding_leaf = function(obj, home, facts) {
+  list(class = class(obj)[1L], bytes = env_size_of(obj, home, facts, fresh = TRUE),
        harness = inherits(obj, "gptr_harness"))
 }
 
@@ -2306,13 +2308,14 @@ risk_binding_safe = function(name, envir, inherits) {
            error = function(e) list(class = "<unknown>", bytes = NA_real_))
 }
 
-#' A byte count for display
+#' A byte count for display ("about 3.4 GB" for an estimate)
 #' @noRd
 risk_bytes = function(b) {
   if (is.na(b)) return("size unknown")
   u = c("B", "KB", "MB", "GB", "TB")
   i = if (b < 1) 1L else min(length(u), floor(log(b, 1024)) + 1L)
-  paste(format(round(b / 1024^(i - 1L), 1), trim = TRUE), u[i])
+  paste0(if (isTRUE(attr(b, "about"))) "about ", format(round(b / 1024^(i - 1L), 1), trim = TRUE),
+         " ", u[i])
 }
 
 # ---- arguments and paths -------------------------------------------------------------------
@@ -2581,7 +2584,7 @@ risk_scan = function(exprs, envir = NULL, root = project_root(), depth = 2L, wd 
   sizes = numeric()
   tg = list(assign = character(), modify = character(), byref = character(),
             remove = character(), super = character(), files = character(),
-            unknown = character(), process = character())
+            unknown = character(), process = character(), inplace = character())
   calls = list(fn = character(), package = character(), line = integer())
   values = character()
   # Paths held in names: every value a name may hold, NA for one the code computes. A
@@ -2721,8 +2724,9 @@ risk_scan = function(exprs, envir = NULL, root = project_root(), depth = 2L, wd 
     slots(name, a, e, ctx)
     if (is.null(row)) return(add(ctx, label, name, 1L, "unlisted"))
     if (by_args(name, row, a, as.list(e)[-1L], ctx, label)) return(invisible())
-    if (startsWith(row$note, "by reference") && name != ":=" && is.symbol(e[[2L]])) {
-      add_tg("byref", as.character(e[[2L]]))
+    if (startsWith(row$note, "by reference")) {
+      add_tg("inplace", name)
+      if (name != ":=" && is.symbol(e[[2L]])) add_tg("byref", as.character(e[[2L]]))
     }
     if (name %in% risk_unknown_funs) add_tg("unknown", paste0(name, "()"))
     lk = risk_lookups[[name]]
@@ -2993,11 +2997,12 @@ risk_scan = function(exprs, envir = NULL, root = project_root(), depth = 2L, wd 
           pc)
       return(TRUE)
     }
-    if (name %in% c("gptr_cache", "gptr_scrub", "gptr_jobs")) {
+    if (name %in% c("gptr_cache", "gptr_scrub", "gptr_jobs", "gptr_trust")) {
       x = switch(name, gptr_cache = risk_arg(a, "action", 1L),
-                 gptr_scrub = risk_arg(a, "dry_run", 2L), risk_arg(a, "kill", 1L))
+                 gptr_scrub = risk_arg(a, "dry_run", 2L), gptr_trust = risk_arg(a, "trust", 2L),
+                 risk_arg(a, "kill", 1L))
       hit = switch(name, gptr_cache = is.character(x) && any(x %in% c("prune", "clear")),
-                   gptr_scrub = isFALSE(x), isTRUE(x))
+                   gptr_scrub = isFALSE(x), gptr_trust = !is.null(x), isTRUE(x))
       if (hit) {
         add(ctx, label, name, 4L, "control")
       } else if (!is.null(x) && !is.character(x) && !is.logical(x)) {
@@ -3077,12 +3082,14 @@ risk_scan = function(exprs, envir = NULL, root = project_root(), depth = 2L, wd 
       }
       return(invisible())
     }
+    # local()'s code binds a plain name, and a for variable, in its own environment
+    if (isTRUE(ctx$own) && !is.call(target) && op %in% c(risk_arrow, "=")) return(invisible())
     add_tg(if (op == "<<-") "super" else "assign", nm)
     if (is.call(target)) add_tg("modify", nm)
     if (op == "<<-") add(ctx, paste(nm, "<<- ..."), "<<-", 2L, "object_write")
     # a plain assignment binds in envir; <<-, assign(), a replacement (of an environment, by
-    # reference) and one inside local(), with() or another risk_unknown_funs call can reach an
-    # enclosing one
+    # reference) and one inside local(envir =), with() or another risk_unknown_funs call can
+    # reach an enclosing one
     info = if (!is.null(envir)) {
       risk_binding_safe(nm, envir,
                         inherits = ctx$away || is.call(target) || !op %in% c(risk_arrow, "="))
@@ -3156,9 +3163,12 @@ risk_scan = function(exprs, envir = NULL, root = project_root(), depth = 2L, wd 
         for (nm in setdiff(names(x), "")) note_assign(as.name(nm), "assign", ctx, x[[nm]])
       }
     }
-    if (r$name == "[" && is.symbol(a[[1L]]) && any(vapply(a, function(x) {
+    if (r$name == "[" && any(vapply(a, function(x) {
       is.call(x) && identical(x[[1L]], as.name(":="))
-    }, logical(1)))) add_tg("byref", as.character(a[[1L]]))
+    }, logical(1)))) {
+      add_tg("inplace", "[")
+      if (is.symbol(a[[1L]])) add_tg("byref", as.character(a[[1L]]))
+    }
     if (r$name %in% c("parse", "str2lang", "str2expression")) {
       txt = if (r$name == "parse") a$text else a[[1L]]
       ex = if (is.character(txt)) tryCatch(parse(text = txt, keep.source = FALSE),
@@ -3181,13 +3191,17 @@ risk_scan = function(exprs, envir = NULL, root = project_root(), depth = 2L, wd 
     # a one-sided formula is a function (a lambda of purrr or dplyr)
     fun = r$name == "function" || (r$name == "~" && length(e) == 2L)
     if (fun) inner$def = TRUE
+    # base local() with one argument runs its code in an environment of its own
+    own = r$name == "local" && length(a) == 1L && !"local" %in% bound$all &&
+      (identical(r$pkg, "base") || is.na(r$pkg) && identical(risk_fn_where("local", envir)$pkg,
+                                                             "base"))
     # an assignment inside eval(), evalq(), with() or within() may bind in an enclosing
     # environment, as <<- and assign() may
-    inner$outer = !fun && (isTRUE(ctx$outer) || r$name %in% c("eval", "evalq", "with", "within"))
+    inner$outer = !fun && !own &&
+      (isTRUE(ctx$outer) || r$name %in% c("eval", "evalq", "with", "within"))
     if (r$name == "function") a = c(as.list(a[[1L]]), a[-1L])
-    # a function body and local()'s code (in an environment of its own) bind their own names
-    # (`known` above)
-    scope = fun || (r$name == "local" && length(a) == 1L && !"local" %in% bound$all)
+    # a function body and local()'s code bind their own names (`known` above)
+    scope = fun || own
     if (scope) {
       up = known
       if (fun) {
@@ -3211,7 +3225,8 @@ risk_scan = function(exprs, envir = NULL, root = project_root(), depth = 2L, wd 
         }
       }
     }
-    inner$away = ctx$away || r$name %in% risk_unknown_funs
+    inner$away = !own && (ctx$away || r$name %in% risk_unknown_funs)
+    inner$own = own || isTRUE(ctx$own) && !inner$away
     for (i in seq_along(a)) if (!identical(a[[i]], quote(expr = ))) walk(a[[i]], inner)
     if (!is.null(back)) attr(known, "wd") <<- back
     if (scope) {
@@ -3300,9 +3315,10 @@ risk_plan_members = c("read", "grep", "find", "ls", "help", "search", "describe"
 
 #' Static targets of R code (the parse walk shared with the checkpointer, IC-31)
 #'
-#' Returns list(assign, modify, byref, remove, super, files, unknown, process, calls) where
-#' `calls` is a data frame (fn, package, line) of every call head and function value, and an
-#' additive `parse_error` flag. Never evaluates the code.
+#' Returns list(assign, modify, byref, remove, super, files, unknown, process, inplace, calls)
+#' where `inplace` names the by-reference functions the code calls (and `[` holding `:=`), whatever
+#' they edit, `calls` is a data frame (fn, package, line) of every call head and function value,
+#' and an additive `parse_error` flag. Never evaluates the code.
 #' @noRd
 code_targets = function(code) {
   parsed = risk_parse(code)

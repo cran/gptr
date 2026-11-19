@@ -1,3 +1,181 @@
+# gptr 1.1.0
+
+Tool calls spend less time in gptr itself. Every permission rule, guard, checkpoint and secret
+check stays; each is paid once per call or per version of an object, at a cost that does not grow
+with the data. Times below are medians against 1.0.1 with a fake provider on one Mac (arm64,
+R 4.6.1) under a load average of 70-500, so they are approximate; the large-object numbers use a
+workspace shaped like task T03 of the gptr-bench benchmark, a list of 300 tables.
+
+## Faster tool calls
+
+* On the gptr-bench T03 replays, run back to back on one Mac against 1.0.1, the time gptr adds
+  around a tool call fell from 1.9-2.1 s to 0.03 s (minimal replay, installed builds), and around
+  the MCP route's second and third requests at 300 tables from 2.6-2.8 s to 0.4-0.6 s (MCP
+  profile, source builds).
+* The size of an object is computed once per version of it and shared by the permission gate,
+  the checkpoints and the workspace summary, which each computed it before. Around the T03
+  workspace's second and third requests gptr now adds 0.67-0.75 s, against 5.0-5.7 s; the request
+  that creates the list takes 1.8 s instead of 4.7 s, and a call that adds one element to it
+  0.56 s instead of 5.8 s, in a non-interactive session. `peter(x, ...)` no longer sizes `x` again
+  for each request. Code you run at the console, in a notebook cell or in a knitr chunk between
+  requests may change an object in place, so the next permission check measures the objects it
+  overwrites again.
+* Sizing an object reads at most 12.5 million strings; longer character data is sampled and the
+  size is shown as an estimate (`about 3.4 GB`) in the workspace summary, object descriptions and
+  the permission question about overwriting it. Objects with fewer strings keep their exact
+  sizes. A vector of 50 million strings is sized in 1.7 s instead of 10.6-14 s. An estimate is at
+  or above the true size on average, and at the defaults of `gptr.protect_size` and
+  `undo.capture_max` no permission or undo decision rests on one.
+* Each tool call's input is classified once, not twice: a 25-line `r` call takes 123 ms instead
+  of 142 ms, 110 ms instead of 132 ms over MCP.
+* `gptr.checkpoint_scan_budget` (0.25 s) now limits the project scan time of a whole request.
+  While it lasts, every writing call scans the project before and after it, as before; past it,
+  calls back up the files they name and one scan at the end of the request records the rest. A
+  ten-call request in a project of 600 entries scans 3 times instead of 20 (0.62 s instead of
+  4.1-4.7 s). Past the budget, an edit you make to a project file while the request runs is
+  recorded as part of it, so undoing the request reverts that edit too, as in large projects
+  before. A slow scan no longer switches the whole session to one scan per turn.
+* A project scan checks each folder's entries in one pass: 1,231 linked input files take 0.04 s
+  instead of 0.21-0.26 s, and 1,231 regular files 0.19-0.21 s instead of 0.36 s.
+* A call in a workspace of 1,000 objects costs 141-152 ms more than in an empty one (was 285 ms),
+  and in one of 10,000 objects 1.7-1.8 s more (was 3.9 s).
+* A request reuses the encoding of the messages it sent before, and the agent loop no longer
+  waits 5 ms after each step: at about 300 messages a turn takes 151 ms of gptr's time instead
+  of 350 ms.
+* The Codex route starts gptr's relay with only the base package attached: 0.13 s instead of
+  0.33 s per request. A coaching session's Codex hook starts the same way: 0.25 s instead of
+  0.5 s per Codex tool call.
+
+## Undo of large objects
+
+* Undo keeps an object's old value by reference and writes nothing before a call. The 2.8 s an
+  interactive session spent saving the T03 list to disk before a call that edits it in place is
+  gone; the edit itself copies only what it touches: a whole vector or matrix, one column of a
+  data frame.
+* The memory and disk limits hold after every call, not only at the end of a turn. Images written
+  to disk count against `undo.disk`, which caps them per session, and a restore reads the file as
+  a stream, needing the object's size in memory instead of twice it.
+* The four undo options are now one setting, `undo`, changed like any other with `gptr_config()`,
+  for example `gptr_config(undo = list(memory = 4e9), .scope = "user")`. Its defaults are those of
+  1.0.1: `capture_max = 1e8`, `memory = 1e9`, `disk = 2e9` and `turns = 20`. The options
+  `gptr.undo.capture_max`, `gptr.undo.memory`, `gptr.undo.disk` and `gptr.undo.turns` are its
+  option layer. `gptr.undo_capture_max`, `gptr.undo_max_bytes`, `gptr.undo_spill_max` and
+  `gptr.undo_turns` are removed, with no aliases; `disk` limits all of a session's images on disk,
+  where `gptr.undo_spill_max` limited one.
+
+## Bug fixes
+
+* An object you change after a turn, by assigning it again or editing it in place, is a conflict
+  at the next undo or redo: your value is kept and reported unless `force = TRUE`. Undo used to
+  overwrite an in-place edit of a value it had restored from disk or from a copy. `?gptr_rewind`
+  describes the edits it cannot see.
+* `gptr_checkpoints()` counts an object as restorable only while its image is still kept, and
+  each "cannot be undone" message names the limit to raise (`undo.memory` or
+  `undo.capture_max`). For code whose targets cannot be predicted, the message lists every object
+  over `undo.capture_max`, since such code may change any of them.
+* Calls served over MCP or to a command-line route (Claude Code, Codex) are gated and
+  checkpointed with the risk of their final input: after a `tool_call` hook rewrites a call into
+  code that writes a file, the file is backed up and `gptr_rewind()` removes it. A served tool
+  whose risk function fails or returns no level is treated as level 3, as on the native route.
+
+# gptr 1.0.1
+
+gptr 1.0.0 is on CRAN: `install.packages("gptr")`. The development version installs with
+`pak::pak("Broccolito/gptr")`.
+
+## New features
+
+* `gptr_models(provider = "codex", refresh = TRUE)` lists the models a provider or the `claude`
+  and `codex` command-line tools advertise, after consent and under the replay guard. Listings run
+  only when you ask, say when they were checked, and keep the earlier entries when a refresh
+  fails. The console footer separates the model you selected from the model the provider reports.
+* Sub-agents resolve model aliases before a backend is chosen and inherit their parent's model
+  unless the call or the agent names another; API providers, Claude Code and Codex share one
+  selection path. An agent can run typed System 1 decisions in bounded parallel batches from its
+  R code; each answer is charged to the session that asked and to its budget.
+* The terminal console shows sub-agents while they work: completed, active and pending counts,
+  each child's model, and its tool and retry progress. Direct team and fan-out calls return
+  visibly, so their reports print.
+* `peter$search()` and `peter$help()` find the installed package's exported functions and help
+  pages, so an agent can look up setup functions such as `gptr_mcp_add()`;
+  `peter$help("gptr::name", source = TRUE)` returns a function's definition.
+* Assisted setup can ask for a credential with hidden input, showing where it goes and how it is
+  stored; the value never reaches the model, and you can skip or cancel. `gptr_login()` gains
+  `scope = "session"` (this R process only) and `scope = "keyring"` (the operating system's
+  keyring). Questions accept `/skip` and `/cancel`.
+* `/mcp serve` returns from the chat to R's prompt while the MCP server keeps serving;
+  `gptr_last() |> peter()` resumes the chat.
+
+## Bug fixes
+
+* Automatic file checkpoints no longer inventory and copy a whole working directory before the
+  first response. A scan runs for at most two seconds, inspects at most 2,000 entries and backs up
+  at most 256 files within the existing byte limits; a scan that stops early is reported once per
+  folder. The files Peter's tools name are still backed up before they change, on every route;
+  other changes to unvisited files (computed paths in R code, shell commands, a CLI's own edits)
+  cannot be undone automatically. Turns that only run R code on objects or only answer in text
+  rewind fully. Folder discovery remains available on demand through `ls`, `find` and `read`.
+* Interrupting an MCP request while its initial message is being sent now sends cancellation,
+  including when progress arrives before the send completes.
+* What you send while Peter works stays in the console's transcript. A steer (Enter, or the
+  pause menu's `s`) is written at once as `steer> <text>` and a follow-up (Tab, or `f`) as
+  `next> <text>`, at the left edge like the `peter> ` prompt. It used to show only on the bottom
+  row, which disappears while R code runs and when the terminal scrolls, and reached the
+  transcript only when the agent took it, marked like an answer. Keys typed while R code runs in
+  this R process are read when it returns, each Enter, Up and Tab in turn; keys typed before the
+  run starts become the draft, never an answer. The bottom row shows from the prompt's Enter,
+  says `responding` while the answer streams and counts what is queued (`1 steer queued`).
+  Answers to a question are read two columns in, under it, so an answer no longer looks like a
+  message to the agent.
+* Typing does not steer in RStudio, R.app or Windows' Rterm, so their banner and `/help` now say
+  how to: `esc, then s, to steer` (Rterm: `ctrl-c, then s, to steer`); in RStudio and Rterm the
+  bottom row says it too and adds `typed lines run after this answer`.
+* A question asked while the bottom row is shown, such as a provider consent, no longer leaves
+  copies of that row in RStudio's console or draws it between the question and its answer.
+* In the console, gptr's yes/no questions, such as consent to send session context to a
+  provider, are asked as console questions (`? <question>`, its keys, the answer read under it),
+  and a declined send prints a dim `Not sent:` notice instead of an error.
+* Token totals count a request whose provider reported no usage apart (`13.9k tokens + 1 request
+  of unknown tokens`) instead of reading `unknown tokens` for the whole session.
+* A tool call's header shows a path inside the project relative to it and shortens a long path or
+  command in the middle, keeping the file name.
+* A Ctrl-C pressed just as an answer ends no longer leaves `peter()` or turns the terminal's echo
+  off (seen with `TERM=dumb`); the console stays and keeps its session.
+* MCP clients no longer stall while gptr waits for a child process, and a served tool cannot run
+  inside another served tool's wait.
+* Plugin setup rejects a marketplace root, and a bundle without usable resources, with a
+  diagnostic that names the fix; an invalid configured plugin path is reported instead of being
+  skipped silently.
+* Help pages for callbacks, custom backends, inferred tool schemas, images, approvals and side
+  effects now match the implementation; project-scoped MCP servers need an initialized
+  workspace (`gptr_init()`).
+* `citation("gptr")` and the site's citation page cite the CRAN release with its DOI,
+  10.32614/CRAN.package.gptr.
+* `model = "codex"` uses the shipped Codex default again: a model the Codex CLI advertises but a
+  ChatGPT login refuses is no longer picked as the default. Codex errors show their message, not
+  raw JSON.
+* System 1 guidance writes the model as a string (`model = "jev"`), so agents no longer look for
+  an object named `jev`. A decision model keys an unnamed input as `input` and a named one by its
+  name, so renaming a variable reuses cached answers. Answers that 1.0.0 recorded for an unnamed
+  input need one live run (`replay = "auto"`) before they replay.
+* Rejected or unsent System 1 requests cost a known zero, a worker's decisions are charged at the
+  System 1 model's price, and `peter()` warns when an agent option such as `backend =` is passed as
+  context.
+* `/skip` and `/cancel` (in any case) typed at a hidden credential prompt skip or cancel instead of
+  being stored, `gptr_login()` reports what it stored and where, and a session login reaches worker
+  sub-agents and coaching runs.
+* Client snippets of `gptr_mcp_serve()`, `$config` and Codex `$env` no longer show the bearer token
+  in Jupyter or knitr output, or in `format()` and `str()`. An explicit `mode =` on a resumed chat
+  applies when the console opens, so `/mcp serve` uses it; in plan mode the server answers
+  read-only R calls and refuses writes.
+* Notebooks run unattended (`jupyter nbconvert --execute`, papermill) no longer wait for an answer
+  to a gptr question; console recordings into `.Rmd` and `.qmd` load gptr and keep `!` lines, so
+  the documents knit; the notebook bound with `gptr_doc()` is the one recorded.
+* Lines of R output reach the model whole instead of being cut at 400 characters; assignments
+  inside `local()` and reading a trust decision are no longer flagged as risky.
+* `peter$search()` keeps callable members, skills and tools ahead of help pages, and a bare plugin
+  name is no longer blocked by a folder of the same name.
+
 # gptr 1.0.0
 
 gptr 1.0.0 is a complete rewrite: it runs language model agents in an existing R session, where

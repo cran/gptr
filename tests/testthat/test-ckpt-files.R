@@ -488,7 +488,7 @@ test_that("the walk prunes .git and .gptr and lists links unfollowed; restores a
                                     ".hg/dirstate" = "v1", ".svn/wc.db" = "v1",
                                     "data/x.csv" = "id"))
   file.symlink(file.path(proj, "data"), file.path(proj, "data_link"))
-  w = ckpt_walk(proj)
+  w = ckpt_scan_run(proj, ckpt_prune(proj), baseline = TRUE)$walk
   expect_setequal(w$path, c("R/a.R", "data/x.csv", "data_link"))
   expect_true(w$link[w$path == "data_link"])
   tr = list(root = proj, prune = ckpt_prune(proj))
@@ -602,7 +602,7 @@ test_that("files over the capture cap and symbolic links are not restorable", {
   expect_true(nzchar(Sys.readlink(file.path(proj, "link.md"))))
 })
 
-test_that("without a sync, an unhashed file changed since the last walk has no pre-image (#24)", {
+test_that("CLI calls back up an unhashed target only while its size and mtime match the scan", {
   local_gptr_options(checkpoint_track_file_max = 10)
   proj = local_project(files = list("edited.csv" = strrep("o", 20), "kept.csv" = strrep("o", 20)))
   ck = ckpt_ck_new("s0000000034")
@@ -619,6 +619,7 @@ test_that("without a sync, an unhashed file changed since the last walk has no p
   expect_true(rows[["kept.csv"]]$restorable)
   u = ckpt_files_undo(ck, frag)
   expect_identical(u$ok[u$item == "file edited.csv"], FALSE)
+  expect_true(u$ok[u$item == "file kept.csv"])
   expect_identical(readLines(file.path(proj, "edited.csv")), "served")
   expect_identical(readLines(file.path(proj, "kept.csv")), strrep("o", 20))
 })
@@ -686,6 +687,24 @@ test_that("undo and redo of a case-only rename preserve bytes on the observed fi
   expect_identical(readLines(file.path(proj, "README.md")), "hello")
 })
 
+test_that("a restored file the file system names in another case gets its recorded name", {
+  proj = local_project(files = list("readme.md" = "hello"))
+  skip_if_not(fs_case_insensitive(proj))
+  ck = ckpt_ck_new("s0000000032")
+  call = list(id = "c1", name = "r", input = list(code = "file.rename('readme.md', 'README.md')"))
+  tok = ckpt_files_before(ck, call, turn = 1L)
+  file.rename(file.path(proj, "readme.md"), file.path(proj, "README.md"))
+  frag = ckpt_files_after(ck, call, tok)
+  # a new file may get the name of the one just removed (the undo's README.md), as on Windows CI
+  write = write_atomic
+  local_mocked_bindings(write_atomic = function(path, ...) {
+    write(file.path(dirname(path), "README.md"), ...)
+  })
+  expect_true(all(ckpt_files_undo(ck, frag)$ok))
+  expect_identical(list.files(proj), "readme.md")
+  expect_identical(readLines(file.path(proj, "readme.md")), "hello")
+})
+
 test_that("a path outside the project and tempdir() is restored only after a human confirms", {
   proj = local_project()
   outside = withr::local_tempdir()
@@ -747,8 +766,9 @@ test_that("restores never write into .git or gptr's user directories; control pa
   expect_true(ctl$ask)
 })
 
-test_that("slow walks switch the session to one scan per turn plus predicted paths", {
-  local_gptr_options(checkpoint_scan_budget = -1, checkpoint_capture_max = 20)
+test_that("past the scan budget a request backs up predicted paths and scans once at its end", {
+  local_gptr_options(checkpoint_scan_budget = -1, checkpoint_capture_max = 20,
+                     checkpoint_scan_timeout = 15)
   proj = local_project(files = list("R/a.R" = "a = 1"))
   ck = ckpt_ck_new("s0000000027")
   call = list(id = "c1", name = "r", input = list(code = "writeLines('a = 2', 'R/a.R')"))
@@ -756,7 +776,6 @@ test_that("slow walks switch the session to one scan per turn plus predicted pat
   writeLines("a = 2", file.path(proj, "R", "a.R"))
   frag = ckpt_files_after(ck, call, tok)
   expect_identical(names(paths_status(frag)), "R/a.R")
-  expect_true(ck$files$per_turn)
   call2 = list(id = "c2", name = "write", input = list(path = "R/b.R", content = "b = 1"))
   tok2 = ckpt_files_before(ck, call2, turn = 1L)
   writeLines("b = 1", file.path(proj, "R", "b.R"))
@@ -788,18 +807,12 @@ test_that("slow walks switch the session to one scan per turn plus predicted pat
   expect_identical(readLines(file.path(proj, "R", "a.R")), "a = 2")
 })
 
-# The notices of gptr.checkpoint_scan_budget that `expr` signals (shown nowhere)
+# The console lines of gptr.checkpoint_scan_budget notices that `expr` writes (shown nowhere)
 scan_notices = function(expr) {
-  seen = new.env(parent = emptyenv())
-  seen$text = character()
-  withCallingHandlers(expr, gptr_message_notice = function(m) {
-    seen$text = c(seen$text, conditionMessage(m))
-    invokeRestart("muffleMessage")
-  })
-  grep("gptr.checkpoint_scan_budget", seen$text, fixed = TRUE, value = TRUE)
+  grep("gptr.checkpoint_scan_budget", utils::capture.output(expr), fixed = TRUE, value = TRUE)
 }
 
-test_that("only the walk counts against gptr.checkpoint_scan_budget, not root lookups", {
+test_that("only the scan counts against gptr.checkpoint_scan_budget, not root lookups", {
   skip_on_cran()
   local_project(gptr = FALSE)
   local_gptr_options(checkpoint_scan_budget = 0.25, quiet = FALSE)
@@ -815,28 +828,136 @@ test_that("only the walk counts against gptr.checkpoint_scan_budget, not root lo
   })
   expect_identical(notices, character())
   expect_identical(readLines("out.txt"), "a")
-  ck = ckpt_ck_of(ckpt_ext_state(e$s), e$s, create = FALSE)
-  expect_false(isTRUE(ck$files$per_turn))
 })
 
-test_that("a walk slower than gptr.checkpoint_scan_budget switches to per-turn scans once", {
+# Every scan takes `secs` seconds as far as gptr.checkpoint_scan_budget can tell
+local_scan_secs = function(secs, .env = parent.frame()) {
+  scan = ckpt_scan_run
+  local_mocked_bindings(ckpt_scan_run = function(...) {
+    result = scan(...)
+    result$seconds = secs
+    result
+  }, .env = .env)
+}
+
+# Ten writing calls of request `turn` that each change a.R, then the request's end scan: the
+# fragment of each call and of the end scan (NULL when it recorded nothing)
+ten_calls = function(ck, root, turn) {
+  call = list(id = "c", name = "r", input = list(code = "source('job.R')"))
+  frags = lapply(1:10, function(i) {
+    tok = ckpt_files_before(ck, call, turn = turn)
+    writeLines(paste("a =", turn, i), file.path(root, "a.R"))
+    ckpt_files_after(ck, call, tok)
+  })
+  c(frags, list(ckpt_files_turn_scan(ck, turn)))
+}
+
+test_that("a request spends the scan budget, then scans once at its end (D-360)", {
+  local_gptr_options(checkpoint_scan_budget = 0.25)
+  proj = local_project(files = list("a.R" = "a = 0"))
+  local_scan_secs(0.2)
+  n = local_calls("ckpt_scan_run")
+  ck = ckpt_ck_new("s0000000097")
+  recorded = c(TRUE, rep(FALSE, 9L), TRUE)
+  for (turn in 1:2) {
+    frags = ten_calls(ck, proj, turn)
+    # a sync and a step around the first call, then one scan at the end; the next request
+    # scans per call again
+    expect_identical(n()[["ckpt_scan_run"]], 3L * turn)
+    expect_identical(!vapply(frags, is.null, NA), recorded)
+    expect_identical(paths_status(frags[[11L]]), c(a.R = "modified"))
+  }
+  expect_true(all(ckpt_files_undo(ck, frags[[11L]])$ok))
+  expect_identical(readLines(file.path(proj, "a.R")), "a = 2 1")
+})
+
+test_that("while the scan budget lasts, every writing call scans twice (D-360)", {
+  local_gptr_options(checkpoint_scan_budget = 0.25)
+  proj = local_project(files = list("a.R" = "a = 0"))
+  local_scan_secs(0.01)
+  n = local_calls("ckpt_scan_run")
+  ck = ckpt_ck_new("s0000000098")
+  frags = ten_calls(ck, proj, 1L)
+  expect_identical(n()[["ckpt_scan_run"]], 20L)
+  expect_identical(!vapply(frags, is.null, NA), c(rep(TRUE, 10L), FALSE))
+})
+
+test_that("a request that spends gptr.checkpoint_scan_budget says so once per root", {
   local_gptr_options(checkpoint_scan_budget = 0.25, quiet = FALSE)
   proj = local_project(files = list("a.R" = "a = 1"))
-  walk = ckpt_walk
-  local_mocked_bindings(ckpt_walk = function(...) {
-    Sys.sleep(0.3)
-    walk(...)
-  })
+  local_scan_secs(0.3)
   ck = ckpt_ck_new("s0000000096")
   call = list(id = "c1", name = "r", input = list(code = "writeLines('a = 2', 'a.R')"))
-  notices = scan_notices(for (i in 1:2) {
-    tok = ckpt_files_before(ck, call, turn = 1L)
+  notices = scan_notices(for (turn in 1:2) for (i in 1:2) {
+    tok = ckpt_files_before(ck, call, turn = turn)
     writeLines(paste("a =", i + 1L), file.path(proj, "a.R"))
     ckpt_files_after(ck, call, tok)
   })
   expect_length(notices, 1L)
-  expect_match(notices, paste0("Checkpoint scans of ", proj), fixed = TRUE)
-  expect_true(ck$files$per_turn)
+  expect_match(notices, paste0("Checkpoint scans of the project folder \"", basename(proj), "\" "),
+               fixed = TRUE)
+  expect_false(grepl(proj, notices, fixed = TRUE))
+})
+
+# A fresh tracker of `root` and a scan that reached every entry or ran out of time
+notice_tracker = function(root) list2env(list(root = root, stat = ckpt_empty_walk()))
+notice_scan = function(complete) {
+  list(walk = ckpt_empty_walk(), hash = character(), mode = integer(), absent = character(),
+       not_files = character(), uncaptured = character(), complete = complete,
+       reason = if (complete) "" else "it ran out of time (gptr.checkpoint_scan_timeout)",
+       seconds = 0)
+}
+
+test_that("an incomplete scan ends a request's per-call scans without a budget notice", {
+  local_gptr_options(checkpoint_scan_budget = 0.25, quiet = FALSE)
+  proj = local_project(files = list("a.R" = "a = 1"))
+  local_mocked_bindings(ckpt_scan_run = function(...) notice_scan(FALSE))
+  n = local_calls("ckpt_scan_run")
+  ck = ckpt_ck_new("s0000000099")
+  call = list(id = "c1", name = "write", input = list(path = "a.R", content = "a"))
+  notices = scan_notices(for (i in 1:2) {
+    tok = ckpt_files_before(ck, call, turn = 1L)
+    writeLines(paste("a =", i + 1L), file.path(proj, "a.R"))
+    frag = ckpt_files_after(ck, call, tok)
+  })
+  expect_identical(notices, character())
+  expect_identical(n()[["ckpt_scan_run"]], 1L)
+  expect_identical(paths_status(frag), c(a.R = "modified"))
+  expect_identical(frag$coverage, "complete")
+})
+
+test_that("the coverage notice is a console line for the person, once per root", {
+  root = file.path(local_project(), "my project")
+  expect_true(dir.create(root))
+  local_gptr_options(quiet = FALSE)
+  expect_silent(ckpt_files_observe(notice_tracker(root), notice_scan(TRUE)))
+  expect_no_message(out <- capture.output(ckpt_files_observe(notice_tracker(root),
+                                                             notice_scan(FALSE))))
+  text = paste(out, collapse = " ")
+  # the folder's name in quotes, not its absolute path, which a narrow console would break
+  # mid-word
+  expect_match(text, paste0("File undo covers only part of the project folder \"my project\": ",
+                            "the automatic scan stopped early because it ran out of time ",
+                            "(gptr.checkpoint_scan_timeout), so"), fixed = TRUE)
+  expect_false(grepl(root, text, fixed = TRUE))
+  expect_false(grepl("ls/find/read|native CLI", text))
+  expect_silent(ckpt_files_observe(notice_tracker(root), notice_scan(FALSE)))
+})
+
+test_that("the coverage notice stays out of tool results, documents and notebooks", {
+  root = local_project()
+  local_gptr_options(quiet = FALSE)
+  for (opt in c("knitr.in.progress", "jupyter.in_kernel")) {
+    withr::with_options(stats::setNames(list(TRUE), opt), {
+      expect_silent(ckpt_files_observe(notice_tracker(root), notice_scan(FALSE)))
+    })
+  }
+  e = new.env()
+  e$observe = function() ckpt_files_observe(notice_tracker(root), notice_scan(FALSE))
+  out = capture.output(res <- eval_r("observe()", e, tee = FALSE))
+  expect_match(paste(out, collapse = " "), "File undo covers only part of", fixed = TRUE)
+  texts = vapply(res$events, function(ev) ev$text %||% "", "")
+  expect_false(any(grepl("undo", texts, ignore.case = TRUE)))
 })
 
 test_that("files that cannot be read are listed, never captured and stop nothing else", {
@@ -854,6 +975,7 @@ test_that("files that cannot be read are listed, never captured and stop nothing
   Sys.chmod(file.path(proj, "key.pem"), "0000", use_umask = FALSE)
   frag = ckpt_files_after(ck, call, tok)
   expect_identical(paths_status(frag), c(key.pem = "created", `R/a.R` = "modified"))
+  expect_identical(frag$coverage, "complete")
   expect_true(all(ckpt_files_undo(ck, frag)$ok))
   expect_identical(readLines(file.path(proj, "R", "a.R")), "a = 1")
   expect_false(file.exists(file.path(proj, "key.pem")))
@@ -971,21 +1093,11 @@ test_that("checkpoint baseline excludes owned FIFOs before hashing", {
   fifo = processx::conn_create_fifo(pipe, read = TRUE, nonblocking = TRUE)
   withr::defer(close(fifo))
   expect_identical(ps::ps_fs_stat(pipe, follow = FALSE)$type, "FIFO")
-  original = hash_file
-  hashed = character()
-  local_mocked_bindings(hash_file = function(path) {
-    if (any(path == pipe)) {
-      stop(structure(list(message = "FIFO hash refused", call = NULL),
-        class = c("ckpt_fifo_hash_refused", "error", "condition")))
-    }
-    hashed <<- c(hashed, path)
-    original(path)
-  })
   ck = ckpt_ck_new("s0000000090")
   tr = ckpt_files_tr(ck)
   ckpt_files_sync(tr)
   expect_setequal(names(tr$hash), c("source.R", "empty.txt"))
-  expect_setequal(basename(hashed), c("source.R", "empty.txt"))
+  expect_true(tr$complete)
   expect_true("supervisor_stdin" %in% tr$stat$path)
   expect_false(ckpt_capturable(pipe))
   expect_identical(ps::ps_fs_stat(pipe, follow = FALSE)$type, "FIFO")
@@ -1024,6 +1136,21 @@ test_that("checkpoint changed FIFOs and links stay listed without capture or res
   expect_identical(readLines(file.path(proj, "source.R")), "answer = 42")
 })
 
+test_that("unchanged links and FIFOs are not reported by later scans", {
+  skip_on_os("windows")
+  proj = local_project(files = list("a.R" = "a = 1", "notes.md" = "notes"))
+  expect_true(file.symlink(file.path(proj, "notes.md"), file.path(proj, "link.md")))
+  fifo = processx::conn_create_fifo(file.path(proj, "pipe"), read = TRUE, nonblocking = TRUE)
+  withr::defer(close(fifo))
+  ck = ckpt_ck_new("s0000000093")
+  call = list(id = "c1", name = "r", input = list(code = "writeLines('a = 2', 'a.R')"))
+  tok = ckpt_files_before(ck, call, 1L)
+  writeLines("a = 2", file.path(proj, "a.R"))
+  expect_identical(paths_status(ckpt_files_after(ck, call, tok)), c(a.R = "modified"))
+  tok = ckpt_files_before(ck, call, 1L)
+  expect_null(ckpt_files_after(ck, call, tok))
+})
+
 test_that("checkpoint racy scans reject a tracked regular file replaced by a FIFO", {
   skip_on_os("windows")
   proj = local_project(files = list("empty.txt" = character()))
@@ -1031,14 +1158,17 @@ test_that("checkpoint racy scans reject a tracked regular file replaced by a FIF
   tr = ckpt_files_tr(ck)
   ckpt_files_sync(tr)
   observed = tr$stat
-  tr$walk_time = observed$mtime[1L]
   pipe = file.path(proj, "empty.txt")
   expect_true(file.remove(pipe))
   fifo = processx::conn_create_fifo(pipe, read = TRUE, nonblocking = TRUE)
   withr::defer(close(fifo))
   expect_identical(ps::ps_fs_stat(pipe, follow = FALSE)$type, "FIFO")
   original = hash_file
-  local_mocked_bindings(ckpt_walk = function(root, prune) observed, hash_file = function(path) {
+  local_mocked_bindings(ckpt_scan_run = function(...) {
+    list(walk = observed, hash = character(), mode = integer(), absent = character(),
+         not_files = character(), uncaptured = c(empty.txt = "not a regular file"),
+         complete = TRUE, reason = "", seconds = 0)
+  }, hash_file = function(path) {
     if (any(path == pipe)) {
       stop(structure(list(message = "FIFO hash refused", call = NULL),
         class = c("ckpt_fifo_hash_refused", "error", "condition")))
@@ -1149,11 +1279,10 @@ test_that("checkpoint prediction preserves capture of a newly created regular fi
 test_that("checkpoint explicit paths reject FIFO and preserve regular size-cap semantics", {
   skip_on_os("windows")
   proj = local_project()
-  local_gptr_options(checkpoint_capture_max = 1)
+  local_gptr_options(checkpoint_capture_max = 1, checkpoint_scan_budget = -1)
   ck = ckpt_ck_new("s0000000095")
   tr = ckpt_files_tr(ck)
   ckpt_files_sync(tr)
-  tr$per_turn = TRUE
   pipe = file.path(proj, "supervisor_stdin")
   call = list(id = "explicit-fifo", name = "write", input = list(path = pipe, content = ""))
   token = ckpt_files_before(ck, call, 1L)

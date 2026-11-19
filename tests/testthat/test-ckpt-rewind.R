@@ -66,7 +66,7 @@ test_that("the checkpointer specs undo and redo a recorded call", {
 test_that("an object changed without an undo copy adds a notice to the tool result (G7 3.9)", {
   skip_on_cran()
   local_project()
-  local_gptr_options(undo_capture_max = 10, undo_max_bytes = 10, undo_spill_max = 10)
+  local_gptr_options(undo.capture_max = 10, undo.memory = 10, undo.disk = 10)
   fake = local_fake_provider(list(fake_tool("r", code = "big[1] = 0"), "ok"))
   e = new.env()
   e$big = as.numeric(1:100)
@@ -108,6 +108,23 @@ test_that("checkpoint = 'off' records nothing, 'files' records files only, plan 
   local_gptr_options(checkpoint = "on")
   s = peter("plan", model = "fake/fake-1", mode = "plan", envir = new.env())
   expect_length(entries_of(s, "gptr.checkpoint"), 0L)
+})
+
+test_that("R code that can write no file skips only the files checkpointer", {
+  r = function(code) list(name = "r", input = list(code = code), risk = gptr_risk(code))
+  for (code in c("x = 1", "fit = lm(mpg ~ wt, mtcars)", "x = readRDS('a.rds')")) {
+    expect_true(ckpt_file_free(r(code)))
+  }
+  for (code in c("writeLines('a', 'f.txt')", "Sys.sleep(0)", "set.seed(1)", "source('job.R')")) {
+    expect_false(ckpt_file_free(r(code)))
+  }
+  expect_false(ckpt_file_free(list(name = "r", input = list(code = "x = 1"))))
+  expect_false(ckpt_file_free(list(name = "write", input = list(path = "a.R"),
+                                   risk = gptr_risk("x = 1"))))
+  ctx = list(mode = function() "auto")
+  expect_true(ckpt_enabled("objects", ctx, r("x = 1")))
+  expect_false(ckpt_enabled("files", ctx, r("x = 1")))
+  expect_true(ckpt_enabled("files", ctx, r("writeLines('a', 'f.txt')")))
 })
 
 test_that("only pure reads skip the checkpointers; a level-0 creation is checkpointed", {
@@ -162,6 +179,7 @@ test_that("on a CLI route the files the child changes during a turn are checkpoi
   skip_on_cran()
   proj = local_project(files = list("R/a.R" = "a = 1"))
   local_mocked_bindings(ckpt_cli_session = function(s) TRUE)
+  local_native_step()
   local_fake_provider(function(request) {
     writeLines("a = 2", file.path(proj, "R", "a.R"))
     "Codex edited R/a.R"
@@ -539,6 +557,7 @@ test_that("a CLI child's file edit is undone by gptr_rewind() (IC-65)", {
   skip_on_cran()
   proj = local_project(files = list("R/a.R" = "a = 1"))
   local_mocked_bindings(ckpt_cli_session = function(s) TRUE)
+  local_native_step()
   local_fake_provider(function(request) {
     writeLines("a = 2", file.path(proj, "R", "a.R"))
     "Codex edited R/a.R"
@@ -553,6 +572,7 @@ test_that("a CLI child's file edit in an aborted turn is undone too (IC-65)", {
   skip_on_cran()
   proj = local_project(files = list("R/a.R" = "a = 1"))
   local_mocked_bindings(ckpt_cli_session = function(s) TRUE)
+  local_native_step()
   st = new.env()
   local_fake_provider(function(request) {
     if (is.null(st$s)) return("ok")
@@ -605,12 +625,13 @@ test_that("undone blocks in a bound document become inert; re-sourcing reproduce
   expect_bound_rewind()
 })
 
-test_that("a turn's file scan never records gptr's own block writes (per-turn mode, CLI route)", {
+test_that("a turn's file scan never records gptr's own block writes (spent budget, CLI route)", {
   skip_on_cran()
   local_gptr_options(checkpoint_scan_budget = -1)
   expect_bound_rewind()
   local_gptr_options(checkpoint_scan_budget = Inf)
   local_mocked_bindings(ckpt_cli_session = function(s) TRUE)
+  local_native_step()
   expect_bound_rewind()
 })
 
@@ -640,6 +661,32 @@ test_that("gptr_checkpoints() lists the turns of the active path (contract 5.12)
   expect_true(all(cp$held_mb >= 0))
   expect_identical(cp$id[2L], session_data(s)$leaf)
   expect_output(print(cp), "Rewind with gptr_rewind")
+})
+
+test_that("gptr_checkpoints() counts as restorable only the images still held", {
+  skip_on_cran()
+  local_project()
+  local_gptr_options(undo.memory = 1e6, undo.disk = 0)
+  local_fake_provider(list(fake_tool("r", code = "a = seq_len(5e4) / 2; b = seq_len(1e5) / 2"),
+                           "one", fake_tool("r", code = "a = a + 1"), "two",
+                           fake_tool("r", code = "b = b + 1"), "three"))
+  s = peter("make", model = "fake/fake-1", mode = "auto", envir = new.env())
+  s |> peter("edit a")
+  expect_identical(gptr_checkpoints(s)$objects, c("2/2", "1/1"))
+  # the image of b does not fit beside a's, nor on disk, so the older image of a is dropped
+  s |> peter("edit b")
+  expect_identical(gptr_checkpoints(s)$objects, c("2/2", "1/0", "1/1"))
+})
+
+test_that("a turn undone and redone still counts its objects as restorable", {
+  skip_on_cran()
+  local_project()
+  s = two_turn_session(new.env())
+  leaf = session_data(s)$leaf
+  gptr_rewind(s, 1)
+  expect_identical(gptr_checkpoints(s, all = TRUE)$objects, c("1/1", "1/1"))
+  gptr_rewind(s, to = leaf)
+  expect_identical(gptr_checkpoints(s)$objects, c("1/1", "1/1"))
 })
 
 test_that("held_mb and disk_mb count 2^20 bytes a megabyte, as the other size reports do", {
@@ -713,6 +760,53 @@ test_that("/undo asks first when the preview finds items it cannot restore", {
   expect_identical(ui$remaining(), 0L)
 })
 
+test_that("/undo's question lists what it restores after what it cannot (D-354)", {
+  skip_on_cran()
+  proj = local_project()
+  local_fake_provider(list(fake_tool("r", code = "x = 2; writeLines('b', 'b.txt')"), "done"))
+  e = new.env()
+  s = peter("change x", model = "fake/fake-1", mode = "auto", envir = e)
+  e$x = 99
+  seen = new.env()
+  ui = list(select = function(title, choices, default = NULL, details = NULL) {
+    seen$details = details
+    1L
+  })
+  ctx = list(session = s, has_ui = function() TRUE, ui = function() ui)
+  out = ckpt_cmd_undo("", ctx)
+  expect_identical(seen$details,
+                   c("object x: conflict: changed after the checkpoint (kept current)",
+                     "file b.txt: would be removed"))
+  expect_true("file b.txt: removed" %in% out)
+  expect_false(file.exists(file.path(proj, "b.txt")))
+})
+
+test_that("/undo's question shows ten items: unrestorable, left as is, then restored (D-354)", {
+  skip_on_cran()
+  proj = local_project()
+  withr::local_preserve_seed()
+  withr::local_options(undo_question_test = NULL)
+  code = paste("x = 2; options(undo_question_test = 1); stats::runif(1)",
+               "for (i in 1:12) writeLines('b', sprintf('f%02d.txt', i))", sep = "; ")
+  local_fake_provider(list(fake_tool("r", code = code), "done"))
+  e = new.env()
+  s = peter("change x", model = "fake/fake-1", mode = "auto", envir = e)
+  e$x = 99
+  seen = new.env()
+  ui = list(select = function(title, choices, default = NULL, details = NULL) {
+    seen$details = details
+    1L
+  })
+  ckpt_cmd_undo("", list(session = s, has_ui = function() TRUE, ui = function() ui))
+  expect_length(seen$details, 11L)
+  expect_match(seen$details[[1L]], "^object x: conflict")
+  expect_match(seen$details[[2L]], "^RNG state: .*left as is")
+  expect_match(seen$details[[3L]], "undo_question_test: would be restored", fixed = TRUE)
+  expect_identical(seen$details[4:10], sprintf("file f%02d.txt: would be removed", 1:7))
+  expect_identical(seen$details[[11L]], "(+ 6 more)")
+  expect_null(getOption("undo_question_test"))
+})
+
 test_that("/undo lists each item once, by its outcome after the whole undo (#37)", {
   skip_on_cran()
   local_project()
@@ -736,7 +830,7 @@ test_that("/undo lists each item once, by its outcome after the whole undo (#37)
   expect_false(file.exists("a.txt"))
 })
 
-test_that("a file is one /undo item when slow walks switch to one scan per turn (#37)", {
+test_that("a file is one /undo item when the request's scan budget is spent (#37)", {
   skip_on_cran()
   local_project()
   local_gptr_options(checkpoint_scan_budget = -1)
@@ -826,4 +920,61 @@ test_that("builtin:checkpoints registers the four commands", {
   expect_setequal(mine, c("undo", "redo", "rewind", "checkpoints"))
   undo = registry_get("command", "undo")
   expect_match(undo$description, "Undo the last turn")
+})
+
+# A request of two writing calls in a project holding notes.txt and a.txt, the person editing
+# notes.txt between them, while each scan takes `secs` seconds as far as
+# gptr.checkpoint_scan_budget can tell
+budget_request = function(secs, .env = parent.frame()) {
+  local_project(files = list("notes.txt" = "mine", "a.txt" = "orig"), .env = .env)
+  scan = ckpt_scan_run
+  local_mocked_bindings(ckpt_scan_run = function(...) {
+    result = scan(...)
+    result$seconds = secs
+    result
+  }, .env = .env)
+  replies = list(fake_tool("r", code = "writeLines('b', 'b.txt')"),
+                 fake_tool("r", code = "writeLines('new', 'a.txt')"), "done")
+  local_fake_provider(function(req) {
+    if (req$n == 2L) writeLines("edited", "notes.txt")
+    replies[[min(req$n, 3L)]]
+  }, .env = .env)
+  peter("write b.txt, then a.txt", model = "fake/fake-1", mode = "auto", envir = new.env())
+}
+
+# The id of the entry holding each file row of a session's checkpoints, named by path
+file_row_ids = function(s) {
+  cps = Filter(function(e) identical(e$custom_type, "gptr.checkpoint"), session_data(s)$entries)
+  unlist(lapply(cps, function(e) {
+    rows = e$data$fragments$files$files
+    stats::setNames(rep(e$data$tool_call_id, length(rows)), vapply(rows, function(r) r$path, ""))
+  }))
+}
+
+test_that("while the scan budget lasts, the person's edit between two calls stays theirs (D-360)", {
+  skip_on_cran()
+  local_gptr_options(checkpoint_scan_budget = 0.25)
+  s = budget_request(0.01)
+  ids = file_row_ids(s)
+  expect_setequal(names(ids), c("b.txt", "a.txt"))
+  expect_false(any(startsWith(ids, "scan-")))
+  expect_no_warning(gptr_rewind(s, turn = -1))
+  expect_identical(readLines("notes.txt"), "edited")
+  expect_identical(readLines("a.txt"), "orig")
+  expect_false(file.exists("b.txt"))
+})
+
+test_that("once the scan budget is spent, the request's end scan records that edit (D-360)", {
+  skip_on_cran()
+  local_gptr_options(checkpoint_scan_budget = 0.25)
+  s = budget_request(0.2)
+  ids = file_row_ids(s)
+  expect_setequal(names(ids), c("b.txt", "a.txt", "notes.txt"))
+  # a.txt, named in the code, is backed up before its call; the end scan finds the edit
+  expect_false(startsWith(ids[["a.txt"]], "scan-"))
+  expect_true(startsWith(ids[["notes.txt"]], "scan-"))
+  expect_no_warning(gptr_rewind(s, turn = -1))
+  expect_identical(readLines("notes.txt"), "mine")
+  expect_identical(readLines("a.txt"), "orig")
+  expect_false(file.exists("b.txt"))
 })

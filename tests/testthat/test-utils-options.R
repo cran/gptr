@@ -28,10 +28,11 @@ test_that("every documented option of contract section 3.1 has a default entry",
     "plot_width", "plot_height", "plot_res", "protect_size", "noninteractive_ask",
     "critical_guard", "secret_guard", "plan_handoff", "background_tools", "compact_at",
     "compact_cold_min", "cache_ttl", "cache_gap", "check_prefix", "artifact_max_bytes",
-    "undo_capture_max", "undo_max_bytes", "undo_spill_max", "undo_turns", "checkpoint",
+    "undo.capture_max", "undo.memory", "undo.disk", "undo.turns", "checkpoint",
     "checkpoint_disk_bytes", "checkpoint_days", "checkpoint_turns",
     "checkpoint_track_file_max", "checkpoint_track_total", "checkpoint_capture_max",
-    "checkpoint_scan_budget", "checkpoint_rng", "checkpoint_close_devices",
+    "checkpoint_scan_budget", "checkpoint_scan_timeout", "checkpoint_rng",
+    "checkpoint_close_devices",
     "redact_min_chars", "redact_patterns", "stream_hold_max", "env_export", "prompt_secrets",
     "deprecations", "history", "s1_max_active", "s1_rounds", "s1_state_max",
     "s1_max_elements", "doc_output_lines", "doc_source_frames", "skills_budget",
@@ -75,6 +76,31 @@ test_that("an IRkernel session can prompt but does not count as a watching human
   expect_false(gptr_has_human())
   withr::local_options(knitr.in.progress = TRUE)
   expect_false(gptr_can_prompt())
+})
+
+test_that("a Jupyter request with allow_stdin = false asks nothing, said once (IC-43)", {
+  # IRkernel installs its executor's readline() in base; the executor holds the request
+  kernel_readline = function(allow) {
+    local({
+      current_request = list(content = list(allow_stdin = allow))
+      function(prompt = "") ""
+    })
+  }
+  the$once[["message:jupyter_no_stdin"]] = NULL
+  local_gptr_options(quiet = FALSE)
+  expect_true(jupyter_stdin(kernel_readline(TRUE)))
+  expect_true(jupyter_stdin(function(prompt = "") ""))
+  expect_true(jupyter_stdin(base::readline))
+  expect_message(expect_false(jupyter_stdin(kernel_readline(FALSE))),
+                 "takes no input.*nbconvert", class = "gptr_message_notice")
+  expect_no_message(expect_false(jupyter_stdin(kernel_readline(FALSE))))
+  withr::local_options(gptr.interactive = NULL, jupyter.in_kernel = TRUE,
+                       knitr.in.progress = NULL)
+  withr::local_envvar(TESTTHAT = "false", `_R_CHECK_PACKAGE_NAME_` = "")
+  local_mocked_bindings(gptr_is_interactive = function() FALSE,
+                        jupyter_stdin = function() FALSE, .package = "gptr")
+  expect_false(gptr_can_prompt())
+  expect_false(gptr_confirm("Record gptr blocks into nb.ipynb?", default = FALSE))
 })
 
 test_that("testthat and R CMD check never count as a human", {
@@ -309,5 +335,49 @@ test_that("a T console's modes keep what is typed at SIGINT, as a D console's do
   expect_true("noflsh" %in% tty$set)
   expect_true("noflsh" %in% log)
   tty_restore()
-  expect_identical(utils::tail(log, 2L), c("SAVED", "-paste"))
+  expect_identical(utils::tail(log, 3L), c("SAVED", "-paste", "-g"))
+})
+
+test_that("tty_restore() sets the saved modes again where a Ctrl-C killed its stty (P30)", {
+  # the stty child is in the terminal's foreground group, so a Ctrl-C kills it with R: the first
+  # restore leaves the call's modes, which the check reads back
+  current = "CALL"
+  log = character()
+  local_mocked_bindings(tty_modes = function(modes = "-g") {
+    log <<- c(log, modes)
+    if (identical(modes, "-g")) return(current)
+    if (length(log) > 2L) current <<- modes
+    character()
+  })
+  the$tty = list2env(list(saved = "SAVED", set = c("-echo", "noflsh")))
+  withr::defer(assign("tty", NULL, envir = the))
+  tty_restore()
+  expect_identical(log, c("SAVED", "-g", "SAVED"))
+  expect_identical(current, "SAVED")
+  expect_null(the$tty)
+})
+
+test_that("a Ctrl-C held while tty_restore() sets the modes is raised as it returns (P30)", {
+  skip_on_cran()
+  skip_on_os("windows")
+  skip_if_sigint_ignored()
+  # held to the unit's end, R raised it at a later statement, past the console's guard too (live
+  # steering test: peter() was left)
+  local_mocked_bindings(tty_modes = function(modes = "-g") {
+    if (identical(modes, "-g")) return("SAVED")
+    tools::pskill(Sys.getpid(), tools::SIGINT)
+    character()
+  })
+  the$tty = list2env(list(saved = "SAVED", set = c("-echo", "noflsh")))
+  withr::defer(assign("tty", NULL, envir = the))
+  where = tryCatch({
+    inner = tryCatch({
+      tty_restore()
+      "after it"
+    }, interrupt = function(e) "in it")
+    Sys.sleep(0)
+    inner
+  }, interrupt = function(e) "later")
+  expect_identical(where, "in it")
+  expect_null(the$tty)
 })

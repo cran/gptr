@@ -28,8 +28,9 @@ file < \verb{options(gptr.*)} < this R session. With named arguments, sets those
 removes a key from the scope. \code{egress} (the providers you allow automatic context to go to) is
 accepted only at user scope. \code{mode = yolo} and turning off local-only Ollama inference
 (\code{providers = list(ollama = list(local_only = FALSE))}) are accepted only at user or session
-scope; a project can only keep local-only inference on. Called from model code during a run, it
-is refused.
+scope; a project can only keep local-only inference on. A change called from model code
+during a run needs an allowing permission decision (a person's, in every mode but \code{yolo}; see
+\link{gptr_security}); otherwise it signals \code{gptr_error_permission}.
 
 The \code{"session"} scope means this R process, not one conversation. User settings live at
 \code{tools::R_user_dir("gptr", "config")/settings.json}; project settings live in \verb{.gptr/}.
@@ -41,11 +42,12 @@ root, not from R's working directory.
 }
 \section{Choosing controls}{
 
-Use settings for defaults such as \code{model}, \code{mode}, \code{context}, \code{budget}, \code{record}, \code{replay}
-and registered extension selections. Use \link{gptr_options} for transport timeouts, output caps,
-undo retention and concurrency. Arguments to \code{\link[=peter]{peter()}} choose values for one call, within
-inherited safety restrictions. \code{vignette("configuration", package = "gptr")} groups all
-core settings and options and explains trust and scope.
+Use settings for defaults such as \code{model}, \code{mode}, \code{context}, \code{budget}, \code{record}, \code{replay}, the
+\code{undo} limits (\code{\link[=gptr_rewind]{gptr_rewind()}}) and registered extension selections. Use \link{gptr_options} for
+transport timeouts, output caps, file checkpoint retention and concurrency. Arguments to
+\code{\link[=peter]{peter()}} choose values for one call, within inherited safety restrictions.
+\code{vignette("configuration", package = "gptr")} groups all core settings and options and explains
+trust and scope.
 }
 
 \examples{

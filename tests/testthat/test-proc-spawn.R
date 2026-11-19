@@ -170,6 +170,43 @@ test_that("proc_run() passes a 2 MB stdin payload complete and enforces its time
   expect_lt(slow$elapsed, 10)
 })
 
+test_that("a child's exit ends a wait outside a pump within a short slice", {
+  skip_on_cran()
+  skip_on_os("windows")
+  withr::defer(reactor_shutdown())
+  seen = new.env(parent = emptyenv())
+  original = proc_spawn
+  local_mocked_bindings(proc_spawn = function(...) {
+    t0 = reactor_now()
+    p = original(...)
+    seen$spawn = reactor_now() - t0
+    p
+  })
+  # the same child waited by processx's p$wait(), which wakes at its exit: load that slows the child
+  # slows both waits, so the bound is on the extra one
+  reference = function() {
+    p = processx::process$new("sleep", "0.05")
+    t0 = reactor_now()
+    p$wait()
+    reactor_now() - t0
+  }
+  # a 200 ms slice made each wait after the spawn last 200 ms, about 0.13 s past the reference; a
+  # child that is still running at the first check shows it; the best of three is robust to load
+  extra = function(run) min(vapply(1:3, function(i) run()$elapsed - seen$spawn - reference(), 0))
+  expect_lt(extra(function() proc_run("sleep", "0.05")), 0.08)
+  expect_lt(extra(function() bridge_sh(c("sleep", "0.05"), merge = TRUE)), 0.08)
+})
+
+test_that("proc_run(merge = TRUE) sends stderr into the stdout file", {
+  skip_on_cran()
+  res = proc_run(rscript_path(), c("--vanilla", "-e", "cat('out\\n'); message('err')"),
+                 merge = TRUE)
+  expect_identical(res$status, 0L)
+  expect_identical(res$stderr, "")
+  expect_match(res$stdout, "out", fixed = TRUE)
+  expect_match(res$stdout, "err", fixed = TRUE)
+})
+
 test_that("proc_run() output past 64 MiB keeps its head and tail and a status line", {
   skip_on_cran()
   code = "x = strrep(paste0(strrep('a', 99), '\\n'), 1e5); cat('first\\n'); for (i in 1:20) cat(x)"

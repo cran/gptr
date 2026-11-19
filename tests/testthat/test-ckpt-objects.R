@@ -156,21 +156,6 @@ test_that("defusing a data frame image leaves the user's data frame intact", {
   expect_identical(ls(st$slots), character())
 })
 
-test_that("an eager disk image restores a large object edited in place", {
-  dir = withr::local_tempdir()
-  e = new.env()
-  e$big = c(1, 2, 3)
-  st = ckpt_obj_store(dir)
-  d = ckpt_capture_disk(st, e, "big")
-  expect_true(file.exists(d$file))
-  expect_identical(ls(st$slots), character())
-  agent_eval("big[1] = 10", e)
-  ckpt_index_add(st, d$key, "f1", "big", "pre", where = "disk", file = d$file)
-  res = ckpt_restore(st, e, "big", d$key)
-  expect_true(res$ok)
-  expect_identical(e$big, c(1, 2, 3))
-})
-
 test_that("the sweep releases captures that no index row owns", {
   e = new.env()
   e$x = 1:3
@@ -204,7 +189,7 @@ test_that("ckpt_predict() reduces code_targets() to the checkpointers' fields (I
   skip_on_cran()
   tg = ckpt_predict("x[1] = 0; y = f(y); write.csv(d, 'out.csv'); rm(z)")
   expect_named(tg, c("assign", "modify", "byref", "remove", "super", "files", "unknown",
-                     "process"))
+                     "process", "inplace"))
   expect_true("x" %in% tg$modify)
   expect_true("y" %in% tg$assign)
   expect_true("z" %in% tg$remove)
@@ -215,16 +200,39 @@ test_that("ckpt_predict() reduces code_targets() to the checkpointers' fields (I
                    c("modify", "assign", "remove", "none"))
 })
 
-test_that("the capture plan follows G7's budget rules", {
-  lim = list(capture_max = 100, max_bytes = 1000, spill_max = 5000)
-  how = ckpt_capture_how(
-    bytes = c(10, 500, 500, 500, 2000, 9000, NA, 10, 10),
-    predicted = c("none", "assign", "modify", "none", "modify", "modify", "none", "byref",
-                  "assign"),
-    mode = c("ref", "ref", "ref", "ref", "ref", "ref", "ref", "copy", "none"),
-    spill_ok = TRUE, lim = lim)
-  expect_identical(how, c("ref", "ref", "disk", "skip", "disk", "skip", "ref", "copy", "none"))
-  expect_identical(ckpt_capture_how(500, "modify", "ref", spill_ok = FALSE, lim = lim), "skip")
+test_that("one capture rule keeps an object by its size and prediction; a skip names its limit", {
+  lim = list(capture_max = 100, memory = 1000, disk = 5000)
+  pm = list(mode = c("ref", "ref", "ref", "ref", "ref", "ref", "copy", "none"),
+            reason = c("", "", "", "", "", "", "", "reference object"))
+  cap = ckpt_capture_how(
+    bytes = c(10, 500, 500, 500, 2000, NA, 10, 10),
+    predicted = c("none", "assign", "modify", "none", "modify", "none", "byref", "assign"),
+    pm = pm, lim = lim)
+  expect_identical(cap$how, c("ref", "ref", "ref", "skip", "skip", "ref", "copy", "none"))
+  expect_identical(cap$reason[c(4L, 5L, 8L)],
+                   c("not predicted to change; larger than undo.capture_max",
+                     "larger than undo.memory", "reference object"))
+})
+
+test_that("a predicted edit over undo.capture_max is held by reference, never on disk (D-368)", {
+  skip_on_cran()
+  local_gptr_options(undo.capture_max = 1000)
+  dir = withr::local_tempdir()
+  e = new.env()
+  e$df = data.frame(a = as.numeric(1:1e5), b = as.numeric(1:1e5), c = as.numeric(1:1e5))
+  e$other = as.numeric(1:1e5)
+  call = list(id = "c1", name = "r", input = list(code = "df$a[1] = 0"))
+  ck = ckpt_ck_new("s0000000020", dir)
+  tok = ckpt_objects_before(ck, call, e)
+  expect_identical(tok$how, ckpt_objects_before(ckpt_ck_new("s0000000021"), call, e)$how)
+  expect_identical(tok$how[match(c("df", "other"), tok$snap$name)], c("ref", "skip"))
+  expect_length(list.files(dir, recursive = TRUE), 0L)
+  agent_eval(call$input$code, e)
+  row = rows_by_name(ckpt_objects_after(ck, call, e, tok))$df
+  expect_true(row$restorable)
+  expect_lt(row$held_bytes, row$bytes / 2)
+  expect_true(ckpt_objects_undo(ck, list(id = tok$frag, turn = 1L, objects = list(row)), e)$ok)
+  expect_identical(e$df$a[1], 1)
 })
 
 test_that("before/after record changed, removed and created bindings; undo and redo swap them", {
@@ -283,9 +291,25 @@ test_that("undo keeps a binding changed after the turn (3-way) unless forced", {
   expect_identical(e$x, c(1, 2, 3))
 })
 
+test_that("a creation whose mark undo.turns dropped is undone by its address (D-369)", {
+  skip_on_cran()
+  local_gptr_options(undo.turns = 1L)
+  ck = ckpt_ck_new("s0000000031")
+  e = new.env()
+  call = list(id = "c1", name = "r", input = list(code = "new = 1"))
+  tok = ckpt_objects_before(ck, call, e, turn = 1L)
+  agent_eval(call$input$code, e)
+  frag = ckpt_objects_after(ck, call, e, tok)
+  ckpt_objects_budget(ck, 3L, e)
+  expect_identical(nrow(ck$obj$index), 0L)
+  u = ckpt_objects_undo(ck, frag, e)
+  expect_true(u$ok)
+  expect_false(exists("new", envir = e, inherits = FALSE))
+})
+
 test_that("reference objects and objects over the budget are reported with a model notice", {
   skip_on_cran()
-  local_gptr_options(undo_capture_max = 100, undo_max_bytes = 200, undo_spill_max = 150)
+  local_gptr_options(undo.capture_max = 100, undo.memory = 200, undo.disk = 150)
   ck = ckpt_ck_new("s0000000003")
   e = new.env()
   e$cfg = new.env()
@@ -300,7 +324,7 @@ test_that("reference objects and objects over the budget are reported with a mod
   expect_false(rows$cfg$restorable)
   expect_match(rows$cfg$reason, "reference object")
   expect_false(rows$big$restorable)
-  expect_match(rows$big$reason, "over the undo budget")
+  expect_identical(rows$big$reason, "larger than undo.memory")
   notes = ckpt_objects_notes(frag)
   expect_length(notes, 2L)
   expect_match(notes, "^note: big \\(7.9 KB\\) was (modified|overwritten) without an undo copy",
@@ -366,10 +390,41 @@ test_that("promises are never forced; a predicted rebinding of one is reported",
   expect_true(rows$x$restorable)
 })
 
-test_that("the turn-end budget spills the largest image and drops images older than undo_turns", {
+test_that("the settle step matches the names and the images once, at any size (P32 T8)", {
+  skip_on_cran()
+  ck = ckpt_ck_new("s0000000019")
+  e = new.env()
+  for (i in 1:2000) assign(sprintf("v%04d", i), i, envir = e)
+  delayedAssign("lazy", stop("forced"), assign.env = e)
+  call = list(id = "c8", name = "r", input = list(code = "v0001 = 0; rm(v0002); new = 1; lazy = 2"))
+  tok = ckpt_objects_before(ck, call, e)
+  agent_eval(call$input$code, e)
+  matches = 0L
+  counted = new.env(parent = asNamespace("gptr"))
+  counted$match = function(...) {
+    matches <<- matches + 1L
+    base::match(...)
+  }
+  after = ckpt_objects_after
+  row = ckpt_settle_row
+  environment(after) = counted
+  environment(row) = counted
+  local_mocked_bindings(ckpt_objects_after = after, ckpt_settle_row = row)
+  frag = ckpt_objects_after(ck, call, e, tok)
+  expect_identical(matches, 2L)
+  rows = rows_by_name(frag)
+  expect_identical(vapply(rows, `[[`, "", "status"),
+                   c(v0001 = "changed", v0002 = "removed", new = "created", lazy = "changed"))
+  expect_identical(vapply(rows, `[[`, TRUE, "restorable"),
+                   c(v0001 = TRUE, v0002 = TRUE, new = TRUE, lazy = FALSE))
+  expect_identical(sort(ck$obj$index$name), c("new", "v0001", "v0002"))
+  expect_length(ls(ck$obj$slots), 2L)
+})
+
+test_that("the turn-end budget spills the largest image and drops images older than undo.turns", {
   skip_on_cran()
   dir = withr::local_tempdir()
-  local_gptr_options(undo_max_bytes = 1000, undo_spill_max = 1e6, undo_turns = 2L)
+  local_gptr_options(undo.memory = 1000, undo.disk = 1e6, undo.turns = 2L)
   ck = ckpt_ck_new("s0000000006", dir)
   st = ck$obj
   e = new.env()
@@ -390,7 +445,7 @@ test_that("the turn-end budget spills the largest image and drops images older t
 })
 
 test_that("an image that cannot be spilled is dropped instead", {
-  local_gptr_options(undo_max_bytes = 10, undo_spill_max = 5)
+  local_gptr_options(undo.memory = 10, undo.disk = 5)
   ck = ckpt_ck_new("s0000000007", withr::local_tempdir())
   e = new.env()
   e$a = as.numeric(1:50)
@@ -403,10 +458,20 @@ test_that("an image that cannot be spilled is dropped instead", {
   expect_length(ls(ck$obj$slots), 0L)
 })
 
-test_that("an image spilled at a turn end is found again by a new R process (force)", {
+test_that("a capture by reference hashes one key for all its bindings", {
+  ck = ckpt_ck_new("s0000000010")
+  e = list2env(list(a = 1, b = 2, c = 3))
+  n = local_calls("id_new")
+  p = ckpt_capture(ck$obj, e, c("a", "b", "c"))
+  expect_identical(n()[["id_new"]], 1L)
+  expect_true(all(grepl("^p[[:alnum:]]+$", p$key)) && !anyDuplicated(p$key))
+  expect_identical(nrow(ckpt_capture(ck$obj, e, character())), 0L)
+})
+
+test_that("an image spilled to disk is found again by a new R process (force)", {
   skip_on_cran()
   dir = withr::local_tempdir()
-  local_gptr_options(undo_max_bytes = 10)
+  local_gptr_options(undo.memory = 10)
   ck = ckpt_ck_new("s0000000009", dir)
   e = new.env()
   e$x = as.numeric(1:50)
@@ -435,7 +500,7 @@ test_that("a redo image spilled at a turn end is redone from disk and undone aga
   agent_eval(call$input$code, e)
   frag = ckpt_objects_after(ck, call, e, tok)
   expect_true(ckpt_objects_undo(ck, frag, e)$ok)
-  local_gptr_options(undo_max_bytes = 10)
+  local_gptr_options(undo.memory = 10)
   ckpt_objects_budget(ck, 2L, e)
   expect_identical(ck$obj$index$where, "disk")
   expect_true(ckpt_objects_redo(ck, frag, e)$ok)
@@ -456,11 +521,12 @@ agent_steps = function(ck, e, codes) {
 
 test_that("a rewind of several fragments of one object follows values restored from disk", {
   skip_on_cran()
-  local_gptr_options(undo_capture_max = 1000, undo_spill_max = 1e7)
+  local_gptr_options(undo.capture_max = 1000, undo.memory = 1e6)
   ck = ckpt_ck_new("s0000000014", withr::local_tempdir())
   e = new.env()
   frags = agent_steps(ck, e, c("big = seq_len(1e5) / 2", "big[2] = 0", "big[3] = 0"))
-  expect_identical(frags[[2]]$objects[[1]]$how, "disk")
+  ckpt_objects_budget(ck, 1L, e)
+  expect_identical(ck$obj$index$where, c("none", "disk", "memory"))
   for (f in rev(frags)) expect_true(ckpt_objects_undo(ck, f, e)$ok)
   expect_false(exists("big", envir = e, inherits = FALSE))
   for (f in frags) expect_true(ckpt_objects_redo(ck, f, e)$ok)
@@ -472,7 +538,7 @@ test_that("images spilled at turn ends keep a rewind of several fragments consis
   ck = ckpt_ck_new("s0000000015", withr::local_tempdir())
   e = new.env()
   frags = agent_steps(ck, e, c("x = as.numeric(1:50)", "x = x * 2"))
-  local_gptr_options(undo_max_bytes = 10)
+  local_gptr_options(undo.memory = 10)
   ckpt_objects_budget(ck, 2L, e)
   for (f in rev(frags)) expect_true(ckpt_objects_undo(ck, f, e)$ok)
   ckpt_objects_budget(ck, 2L, e)
@@ -483,18 +549,92 @@ test_that("images spilled at turn ends keep a rewind of several fragments consis
   expect_false(exists("x", envir = e, inherits = FALSE))
 })
 
-test_that("a budget that cannot spill drops the oldest image and keeps the newest undo", {
+test_that("after every call the largest image is spilled, else the oldest dropped (D-368)", {
   skip_on_cran()
-  local_gptr_options(undo_max_bytes = 1e6)
-  ck = ckpt_ck_new("s0000000016")
+  local_gptr_options(undo.memory = 1e6)
+  dir = withr::local_tempdir()
+  for (spill in c(TRUE, FALSE)) {
+    ck = ckpt_ck_new("s0000000016", if (spill) dir)
+    e = new.env()
+    e$a = seq_len(5e4) / 2
+    e$b = seq_len(1e5) / 2
+    frags = agent_steps(ck, e, c("a = a + 1", "b = b + 1"))
+    idx = ck$obj$index
+    if (spill) {
+      expect_identical(idx$where, c("memory", "disk"))
+      expect_identical(frags[[2]]$objects[[1]]$where, "disk")
+      expect_identical(idx$bytes[2], as.numeric(file.size(idx$file[2])))
+    } else {
+      expect_identical(idx$name, "b")
+      expect_match(ckpt_objects_undo(ck, frags[[1]], e)$action, "^not restored \\(no pre-image")
+    }
+    expect_true(ckpt_objects_undo(ck, frags[[2]], e)$ok)
+    expect_identical(e$b, seq_len(1e5) / 2)
+  }
+})
+
+test_that("an image dropped in its own call leaves a row that says so (D-368)", {
+  skip_on_cran()
+  local_gptr_options(undo.memory = 1000)
+  ck = ckpt_ck_new("s0000000023")
   e = new.env()
-  e$a = as.numeric(seq_len(5e4))
-  e$b = as.numeric(seq_len(1e5))
-  frags = agent_steps(ck, e, c("a = a + 1", "b = b + 1"))
-  ckpt_objects_budget(ck, 1L, e)
-  expect_identical(ck$obj$index$name, "b")
-  expect_true(ckpt_objects_undo(ck, frags[[2]], e)$ok)
-  expect_identical(e$b, as.numeric(seq_len(1e5)))
+  e$x = seq_len(1e4) / 2
+  row = agent_steps(ck, e, "x = x * 2")[[1L]]$objects[[1L]]
+  expect_false(row$restorable)
+  expect_identical(row$reason, "dropped to stay within undo.memory, undo.disk and undo.turns")
+  expect_identical(nrow(ck$obj$index), 0L)
+  expect_length(ls(ck$obj$slots), 0L)
+})
+
+test_that("an image left alone with what a spilled image shared is measured again (D-368)", {
+  skip_on_cran()
+  dir = withr::local_tempdir()
+  local_gptr_options(undo.memory = 1e5, undo.disk = 1e9)
+  ck = ckpt_ck_new("s0000000032", dir)
+  e = new.env()
+  e$L = list(a = as.numeric(1:2e4), b = as.numeric(1:2e4), z = 1)
+  for (t in 1:3) {
+    call = list(id = paste0("c", t), name = "r",
+                input = list(code = c("L$z = 2", "L$a[1] = 0", "L$b[1] = 0")[t]))
+    tok = ckpt_objects_before(ck, call, e, turn = t)
+    agent_eval(call$input$code, e)
+    ckpt_objects_after(ck, call, e, tok)
+  }
+  mem = ck$obj$index[ck$obj$index$where == "memory", , drop = FALSE]
+  held = vapply(mem$key, function(k) ckpt_unshared_bytes(ck$obj, k, e, "L"), 0)
+  expect_lte(sum(held), 1e5)
+  expect_identical(mem$bytes, unname(held))
+})
+
+test_that("disk images over undo.disk are dropped oldest first, their files deleted (D-368)", {
+  skip_on_cran()
+  local_gptr_options(undo.memory = 10, undo.disk = 1000)
+  dir = withr::local_tempdir()
+  ck = ckpt_ck_new("s0000000024", dir)
+  e = new.env()
+  e$x = sqrt(1:50)
+  frags = agent_steps(ck, e, rep("x = x + 1", 3L))
+  idx = ck$obj$index
+  expect_identical(idx$frag, c(frags[[2]]$id, frags[[3]]$id))
+  expect_identical(sort(list.files(dir, full.names = TRUE)), sort(idx$file))
+  expect_lte(sum(idx$bytes), 1000)
+})
+
+test_that("a value restored from disk is the original and stays editable in place (D-368)", {
+  skip_on_cran()
+  local_gptr_options(undo.memory = 10)
+  ck = ckpt_ck_new("s0000000025", withr::local_tempdir())
+  e = new.env()
+  e$x = seq_len(1e5) / 2
+  frag = agent_steps(ck, e, "x = x * 2")[[1L]]
+  expect_identical(frag$objects[[1L]]$where, "disk")
+  expect_true(ckpt_objects_undo(ck, frag, e)$ok)
+  a0 = ckpt_addr(e, "x")
+  agent_eval("x[4] = 0", e)
+  expect_identical(ckpt_addr(e, "x"), a0)
+  orig = seq_len(1e5) / 2
+  orig[4] = 0
+  expect_identical(e$x, orig)
 })
 
 test_that("spilling an image the binding holds again raises no false conflict", {
@@ -504,21 +644,55 @@ test_that("spilling an image the binding holds again raises no false conflict", 
   e$x = as.numeric(1:50)
   e$y = e$x
   frags = agent_steps(ck, e, c("x = x * 2", "x = y"))
-  local_gptr_options(undo_max_bytes = 10)
+  local_gptr_options(undo.memory = 10)
   ckpt_objects_budget(ck, 1L, e)
   for (f in rev(frags)) expect_true(ckpt_objects_undo(ck, f, e)$ok)
   expect_identical(e$x, as.numeric(1:50))
 })
 
-test_that("a predicted in-place edit keeps its disk image although the fingerprint misses it", {
+test_that("a change made after a restore from disk is a conflict, kept unless forced (D-369)", {
   skip_on_cran()
-  local_gptr_options(undo_capture_max = 1000, undo_max_bytes = 2000, undo_spill_max = 1e7)
-  ck = ckpt_ck_new("s0000000010", withr::local_tempdir())
+  local_gptr_options(undo.memory = 10)
+  # the steps, the person's in-place edit after the undo, and the value a redo gives back
+  cases = list(x = c("x = seq_len(1e3) / 2", "x = x * 2", "x[1] = 99", "x[1] == 1"),
+               L = c("L = list(a = 1:3, b = seq_len(1e3) / 2)", "L$c = 1", "L$b[1] = 0",
+                     "identical(L$c, 1)"))
+  for (nm in names(cases)) {
+    ck = ckpt_ck_new("s0000000026", withr::local_tempdir())
+    e = new.env()
+    frags = agent_steps(ck, e, cases[[nm]][1:2])
+    expect_identical(ck$obj$index$where[ck$obj$index$role == "pre"], "disk")
+    expect_true(ckpt_objects_undo(ck, frags[[2]], e)$ok)
+    agent_eval(cases[[nm]][3], e)
+    edited = rlang::hash(get(nm, envir = e))
+    expect_match(ckpt_objects_undo(ck, frags[[1]], e)$action, "^conflict")
+    expect_match(ckpt_objects_redo(ck, frags[[2]], e)$action, "^conflict")
+    expect_identical(rlang::hash(get(nm, envir = e)), edited)
+    expect_true(ckpt_objects_redo(ck, frags[[2]], e, force = TRUE)$ok)
+    expect_true(eval(str2lang(cases[[nm]][4]), e))
+  }
+})
+
+test_that("an in-place edit of a value the fingerprint does not sample is not seen (D-369)", {
+  # fingerprint() samples 64 of the 1e6 values: x[1] is one, x[37] is not. An end-to-end edit
+  # is in place only while nothing else references x, which the test cannot control.
+  x = seq_len(1e6) / 2
+  y = x
+  y[37] = 0
+  expect_identical(fingerprint_sample(y), fingerprint_sample(x))
+  y[1] = 0
+  expect_false(identical(fingerprint_sample(y), fingerprint_sample(x)))
+})
+
+test_that("a predicted in-place edit the fingerprint misses is held by reference and undone", {
+  skip_on_cran()
+  local_gptr_options(undo.capture_max = 1000)
+  ck = ckpt_ck_new("s0000000010")
   e = new.env()
   e$big = seq_len(1e5) / 2
   call = list(id = "c5", name = "r", input = list(code = "big[2] = 0"))
   tok = ckpt_objects_before(ck, call, e)
-  expect_identical(tok$how, "disk")
+  expect_identical(tok$how, "ref")
   agent_eval(call$input$code, e)
   frag = ckpt_objects_after(ck, call, e, tok)
   expect_true(frag$objects[[1]]$restorable)
@@ -545,7 +719,7 @@ test_that("an image key from a fragment never leaves the spill directory", {
 
 test_that("checkpoint.note names what cannot be undone", {
   skip_on_cran()
-  local_gptr_options(undo_capture_max = 100, undo_max_bytes = 200, undo_spill_max = 150)
+  local_gptr_options(undo.capture_max = 100, undo.memory = 200, undo.disk = 150)
   e = new.env()
   e$cfg = new.env()
   e$big = as.numeric(1:1000)
@@ -562,14 +736,36 @@ test_that("checkpoint.note names what cannot be undone", {
   expect_null(ckpt_note(list(input = list(path = "a.R")), run))
   note = ckpt_note(list(input = list(code = "cfg$a = 1; big[1] = 0")), run)
   expect_match(note, "^cannot be undone: ")
-  expect_match(note, "big (7.9 KB, over the undo budget)", fixed = TRUE)
+  expect_match(note, "big (7.9 KB, larger than undo.memory)", fixed = TRUE)
   expect_match(note, "cfg (reference object", fixed = TRUE)
+  # a computed name: the code may change any binding, so the one too large to keep is named
+  note = ckpt_note(list(input = list(code = "assign(paste0('b', 'ig'), 0)")), run)
+  expect_match(note, "big (7.9 KB, not predicted to change; larger than undo.capture_max)",
+               fixed = TRUE)
+  expect_false(grepl("small", note, fixed = TRUE))
   expect_null(ckpt_note(list(input = list(code = "big[1] = 0")), NULL))
   local_gptr_options(checkpoint = "files")
   expect_identical(ckpt_note(list(input = list(code = "small = 2")), run),
                    "cannot be undone: small (objects are not checkpointed here)")
   local_gptr_options(checkpoint = "off")
   expect_match(ckpt_note(list(input = list(code = "small = 2")), run), "checkpoints are off")
+})
+
+test_that("a sampled size reads about in both undo notes (D-356)", {
+  skip_on_cran()
+  local_mocked_bindings(env_size_strings_max = 1e4)
+  local_gptr_options(undo.capture_max = 100, undo.memory = 200, undo.disk = 150)
+  e = new.env()
+  e$big = paste0("s", 1:2e4)
+  local_mocked_bindings(run_eval_env = function(run) run$envir, session_home = function(s) e)
+  call = list(id = "c4", name = "r", input = list(code = "big[1] = 'a'"))
+  expect_match(ckpt_note(call, list(envir = e)), "big (about 1.2 MB, larger than undo.memory)",
+               fixed = TRUE)
+  ck = ckpt_ck_new("s0000000004")
+  tok = ckpt_objects_before(ck, call, e)
+  agent_eval(call$input$code, e)
+  expect_match(ckpt_objects_notes(ckpt_objects_after(ck, call, e, tok)),
+               "^note: big \\(about 1.2 MB\\) was (modified|overwritten) without an undo copy")
 })
 
 test_that("the state checkpointer restores options and the working directory (3-way)", {

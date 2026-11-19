@@ -41,7 +41,9 @@ asking, and still asks before deleting protected files, files outside the projec
 project itself, moving the working directory out of the project, \code{rm(list = ls())},
 \verb{options(gptr.*)} and sending a secret over the network (see Secrets below); \code{plan} changes
 nothing, though a call it reads as read-only can still use the network or start a process:
-\code{gptr_models(refresh = TRUE)} downloads the model catalog, and \code{gptr_providers()} with
+\code{gptr_models(refresh = TRUE)} downloads the model catalog or, with \verb{provider =}, asks that
+provider for its models with its credential (starting the \code{claude} or \code{codex} tool for those),
+and \code{gptr_providers()} with
 \code{check = TRUE} or \code{check_login = TRUE} contacts the providers or starts the \code{claude} and
 \code{codex} status commands. In every mode
 \code{r} code that calls \code{q()}, \code{readline()} or another function that would end, pause or hang your R
@@ -271,7 +273,9 @@ committing.
 \verb{.gptr/checkpoints/} (pre-images of objects and files) and the data snapshots of artifacts
 (\verb{.gptr/artifacts/<id>/v<n>/data/}) are excluded from git by default. The checkpoints never
 hold a copy of a protected file or one that configures R or gptr (\code{.env}, \code{.Renviron}, keys
-under \verb{.ssh/}).
+under \verb{.ssh/}). Object images, kept by reference in memory or spilled to the checkpoints as
+files, hold workspace objects' values with nothing redacted (\code{\link[=gptr_rewind]{gptr_rewind()}} says which are
+kept).
 \item \verb{.gptr/plans/} (plans proposed in \code{plan} mode) and the \code{app.R} of each artifact are
 committed by default; they can quote data values the model saw.
 \item Documents you record into keep the model's code and up to \code{gptr.doc_output_lines} lines of

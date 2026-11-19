@@ -21,11 +21,12 @@ gptr_option_defaults = list(
   plot_height = 512L, plot_res = 120L, protect_size = 1e8, noninteractive_ask = "stop",
   critical_guard = TRUE, secret_guard = TRUE, plan_handoff = TRUE, background_tools = "idle",
   compact_at = 200000, compact_cold_min = 100000, cache_ttl = "gap", cache_gap = 240,
-  check_prefix = "event", artifact_max_bytes = 5e8, undo_capture_max = 1e8,
-  undo_max_bytes = 1e9, undo_spill_max = 2e9, undo_turns = 20L, checkpoint = "on",
+  check_prefix = "event", artifact_max_bytes = 5e8, undo.capture_max = 1e8,
+  undo.memory = 1e9, undo.disk = 2e9, undo.turns = 20L, checkpoint = "on",
   checkpoint_disk_bytes = 2e9, checkpoint_days = 30, checkpoint_turns = 100,
   checkpoint_track_file_max = 1e6, checkpoint_track_total = 1e8,
-  checkpoint_capture_max = 5e7, checkpoint_scan_budget = 0.25, checkpoint_rng = TRUE,
+  checkpoint_capture_max = 5e7, checkpoint_scan_budget = 0.25,
+  checkpoint_scan_timeout = 2, checkpoint_rng = TRUE,
   checkpoint_close_devices = FALSE, redact_min_chars = 8L, redact_patterns = TRUE,
   stream_hold_max = 4096L, env_export = TRUE, prompt_secrets = "redact",
   deprecations = "warn", history = TRUE, s1_max_active = 8L, s1_rounds = 3L,
@@ -145,14 +146,22 @@ tty_call = function(keys) {
   invisible(tty)
 }
 
-#' Restore the modes a console call saved (tty_call()), once
+#' Restore the modes a console call saved (tty_call()), once, as one unit a Ctrl-C does not cut:
+#' that Ctrl-C kills the stty child too, in the terminal's foreground group, so the modes are read
+#' back and set again where they did not take; it is raised as the unit ends (Sys.sleep() checks),
+#' in the caller's scope: R would raise it at a later statement, past the console's guard too
 #' @noRd
 tty_restore = function(tty = the$tty) {
   if (identical(the$tty, tty)) the$tty = NULL
   saved = tty$saved
   if (is.null(saved)) return(invisible(NULL))
   tty$saved = NULL
-  tty_modes(c(saved, if ("paste" %in% tty$set) "-paste"))
+  back = c(saved, if ("paste" %in% tty$set) "-paste")
+  suspendInterrupts({
+    tty_modes(back)
+    if (!identical(tty_modes(), saved)) tty_modes(back)
+  })
+  Sys.sleep(0)
   invisible(NULL)
 }
 
@@ -255,23 +264,29 @@ tty_query = function(query, ms = 1500) {
   got
 }
 
-#' Text without the terminal's answers to tty_query(), an OSC reply (`ESC ] ... BEL` or `ST`) and
-#' DA1's `ESC [ ? ... c`, so a reply that comes late is never typed text (IC-82)
+#' Text without the terminal's answers to tty_query(), an OSC reply (`ESC ] ... BEL` or `ST`), a
+#' cursor report (`ESC [ row ; col R`) and DA1's `ESC [ ? ... c`, so a reply that comes late is
+#' never typed text (IC-82)
 #' @noRd
 tty_unreply = function(x) {
-  gsub("\033\\][^\a\033]*(\a|\033\\\\)?|\033\\[\\?[0-9;]*c", "", x, perl = TRUE)
+  gsub("\033\\][^\a\033]*(\a|\033\\\\)?|\033\\[[0-9]+;[0-9]+R|\033\\[\\?[0-9;]*c", "", x,
+       perl = TRUE)
 }
 
 #' Mockable wrapper of readline(); the answer is normalised to UTF-8 (IC-62). The REPL passes its
 #' own copy of readline() as `read` (console_reader()). The seconds it waited go to
 #' `the$readline_secs` (readline_answer()); readline() keeps only 255 bytes of a prompt, so one
 #' over 200 bytes, or in the console margin (D-186) one wider than its content row, is printed
-#' whole (word-wrapped in the margin) and read after "> " (in the margin too) (IC-75). With `hide`
+#' whole (word-wrapped in the margin) and read after "> " (in the margin too) (IC-75). A live row
+#' shown is cleared first, so none sits between a question and its prompt, nor stays in a console
+#' that cannot erase a row once a line ends after it (RStudio); it is drawn again only once the
+#' read returns (D-301). With `hide`
 #' (a secret's tty_secret()) it reads with the echo off, the last mode set before the read, and
 #' restores `hide` first on exit, also after an interrupt; GNU readline and libedit then draw
 #' nothing typed, nor the Enter, whose newline follows the answer (IC-77)
 #' @noRd
 gptr_readline = function(prompt = "", read = readline, hide = NULL) {
+  if (!is.null(the$live_row)) the$live_row$clear()
   pad = console_pad()
   text = trimws(prompt, "left")
   if (nchar(prompt, type = "bytes") > 200L || (nzchar(pad) &&
@@ -288,14 +303,21 @@ gptr_readline = function(prompt = "", read = readline, hide = NULL) {
     on.exit(tty_modes(tty$set), add = TRUE)
   } else if (isTRUE(tty$quiet)) {
     # readline shows what it reads only where the echo is on as it starts; its prompt erases a key
-    # the terminal echoed in that moment (tty_question())
+    # the terminal echoed in that moment (tty_question()), after its leading blanks, which it then
+    # steps over: macOS libedit in TERM=dumb draws an answer over a prompt whose hidden start is
+    # followed by a blank and a wide glyph (two blanks, U+203A, a blank)
     tty$quiet = FALSE
     tty_modes(tty$saved)
-    prompt = paste0("\001\r\033[K\002", prompt)
+    lead = attr(regexpr("^ *", prompt), "match.length")
+    prompt = paste0(strrep(" ", lead), "\001\r\033[K", if (lead) paste0("\033[", lead, "C"), "\002",
+                    substring(prompt, lead + 1L))
   }
   if (!is.null(hide)) {
     on.exit(tty_modes(hide), add = TRUE, after = FALSE)
-    tty_modes("-echo")
+    if (is.null(tty_modes("-echo"))) {
+      gptr_abort("The terminal could not disable echo; no credential was read.", "not_available",
+                 member = "hidden credential input", provided_by = "terminal")
+    }
   }
   start = proc.time()[["elapsed"]]
   x = as_utf8(read(prompt))
@@ -383,16 +405,40 @@ gptr_has_human = function() {
 gptr_can_prompt = function() {
   opt = getOption("gptr.interactive")
   if (!is.null(opt)) return(isTRUE(opt))
-  asks = gptr_is_interactive() || isTRUE(getOption("jupyter.in_kernel"))
+  asks = gptr_is_interactive() || (isTRUE(getOption("jupyter.in_kernel")) && jupyter_stdin())
   asks && !is_knitting() && !is_testthat() && !check_running()
 }
 
-#' Yes/no question; `default` when nobody can answer. Never askYesNo().
+#' Does the Jupyter client answer this kernel's readline()? IRkernel installs its executor's
+#' readline() in base, and the executor holds the current request: a client that serves no input
+#' (nbconvert, papermill, Quarto's jupyter engine) sends `allow_stdin = false`, and the readline
+#' would then wait forever. Only that explicit false says no, once with a notice (IC-43)
+#' @noRd
+jupyter_stdin = function(read = readline) {
+  allow = tryCatch(get0("current_request", environment(read), inherits = FALSE)$content$allow_stdin,
+                   error = function(e) NULL)
+  if (!isFALSE(allow)) return(TRUE)
+  gptr_inform(paste0("gptr asks no questions in this kernel: its Jupyter client takes no input ",
+                     "(nbconvert, papermill and Quarto run notebooks so). Each question takes ",
+                     "its unattended answer: a document is recorded into only with consent ",
+                     "given beforehand (gptr_doc()), an untrusted project's resources are not ",
+                     "loaded and actions that need approval are refused."), "notice",
+              .once = "jupyter_no_stdin")
+  FALSE
+}
+
+#' Yes/no question; `default` when nobody can answer. Never askYesNo(). It is the UI's question
+#' where the UI asks one (the ui.get service's `confirm`: the console's, under it, D-306), else
+#' `<question> [y/N] ` at readline
 #' @noRd
 gptr_confirm = function(question, default = FALSE) {
   check_string(question, "question")
   check_flag(default, "default")
   if (!gptr_can_prompt()) return(default)
+  ui = if (ext_service_has("ui.get")) {
+    tryCatch(ext_service_get("ui.get")(NULL), error = function(e) NULL)
+  }
+  if (is.function(ui$confirm)) return(isTRUE(ui$confirm(question, default)))
   hint = if (default) " [Y/n] " else " [y/N] "
   answer = tolower(trimws(readline_answer(paste0(question, hint))))
   if (!nzchar(answer)) return(default)
@@ -589,7 +635,13 @@ s3_register = function(generic, class, method = NULL) {
 #' - `gptr.critical_guard` (logical, `TRUE`): level-4 actions ask even in `auto` mode.
 #' - `gptr.secret_guard` (logical, `TRUE`): reads of registered secrets ask even in `auto`
 #'   mode; [gptr_security] lists the reads.
-#' - `gptr.protect_size` (bytes, `1e8`): overwriting a larger object is a level-3 action.
+#' - `gptr.protect_size` (bytes, `1e8`): overwriting a larger object is a level-3 action. Each
+#'   version of an object is sized once and the size reused: after code you run between requests
+#'   (at R's prompt once a request ran, a console `!` line, a notebook cell, a knitr chunk) the
+#'   next check sizes what it overwrites again; an edit in place made otherwise, by a callback
+#'   say, counts once the object is rebound or Peter's code changes it. An object with more than
+#'   12.5 million strings is sized from a sample of them: an estimate, at or above its true size
+#'   on average.
 #' - `gptr.plan_handoff` (logical, `TRUE`): hand the plan a `plan` run proposes, once, to the next
 #'   top-level `peter()` call from the same environment, within an hour and in another mode;
 #'   another `peter()` call first, or a next call inside a loop or a run, discards it.
@@ -611,18 +663,28 @@ s3_register = function(generic, class, method = NULL) {
 #'
 #' @section Checkpoints and undo:
 #' - `gptr.checkpoint` (character, `"on"`): `"on"`, `"files"` or `"off"`.
-#' - `gptr.undo_capture_max` (bytes, `1e8`): objects up to this size are captured by reference
-#'   before a change, even when the change was not predicted.
-#' - `gptr.undo_max_bytes` (bytes, `1e9`): object images held in memory per session.
-#' - `gptr.undo_spill_max` (bytes, `2e9`): the largest object image written to disk.
-#' - `gptr.undo_turns` (integer, `20`): object images older than this many turns are dropped.
+#' - `gptr.undo.capture_max` (bytes, *settings*, `1e8`), the option layer of the setting
+#'   `undo.capture_max` (see [gptr_rewind()]): every object up to this size is kept by reference
+#'   before a call that runs R code.
+#' - `gptr.undo.memory` (bytes, *settings*, `1e9`), the option layer of `undo.memory`: an object
+#'   the code is predicted to change is kept up to this size; the images of a session hold at
+#'   most this many bytes in memory.
+#' - `gptr.undo.disk` (bytes, *settings*, `2e9`), the option layer of `undo.disk`: bytes of
+#'   images spilled to disk per session.
+#' - `gptr.undo.turns` (integer, *settings*, `20`), the option layer of `undo.turns`: images
+#'   older than this many turns are dropped.
 #' - `gptr.checkpoint_disk_bytes` (bytes, `2e9`), `gptr.checkpoint_days` (days, `30`) and
 #'   `gptr.checkpoint_turns` (integer, `100`): retention of the checkpoint store.
 #' - `gptr.checkpoint_track_file_max` (bytes, `1e6`) and `gptr.checkpoint_track_total` (bytes,
-#'   `1e8`): the per-file and total size of tracked project files.
+#'   `1e8`): the largest file the first scan stores, and what one scan stores in all.
 #' - `gptr.checkpoint_capture_max` (bytes, `5e7`): a larger changed file gets no stored copy.
-#' - `gptr.checkpoint_scan_budget` (seconds, `0.25`): above this walk time the project is
-#'   scanned once per turn.
+#' - `gptr.checkpoint_scan_budget` (seconds, `0.25`): project scan time per request; past it,
+#'   its calls back up the files they name and one scan at its end records the rest, edits you
+#'   made to the project meanwhile included. An incomplete scan spends the budget at once.
+#' - `gptr.checkpoint_scan_timeout` (seconds, `2`): the longest an automatic file scan runs.
+#'   Scans inspect at most 2,000 entries and back up at most 256 files within the byte limits
+#'   above. Incomplete scans are reported; unvisited files have no automatic undo coverage.
+#'   Predicted write targets are backed up separately.
 #' - `gptr.checkpoint_rng` (logical, `TRUE`): report changes of the random-number state in the
 #'   rewind report (gptr never changes your random seed).
 #' - `gptr.checkpoint_close_devices` (logical, `FALSE`): close graphics devices opened by an

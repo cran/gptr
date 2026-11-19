@@ -714,9 +714,12 @@ test_that("a forwarded request is re-classified from its raw input (IC-53)", {
   })
   forged = a_call("rm_all", tool = spec)
   forged$risk = list(level = 0L)
+  n = local_calls("call_risk")
   dec = perm_check(forged, run)
   expect_identical(dec$decision, "deny")
   expect_identical(dec$risk$level, 3L)
+  # the gate of a forwarded request (run$gate, worker_on_line()) classifies it itself (D-359)
+  expect_identical(n()[["call_risk"]], 1L)
 })
 
 # ---------------------------------------------------------------- never throws, fail closed
@@ -740,7 +743,7 @@ test_that("a risk record without a level from 0 to 4 counts as level 3 and never
 test_that("an internal failure of the pipeline becomes an error result with paired events", {
   local_permissive()
   local_tool("w", function(input, ctx) "written")
-  local_mocked_bindings(perm_check = function(call, run) stop("kernel bug"))
+  local_mocked_bindings(perm_check = function(...) stop("kernel bug"))
   s = test_session()
   ev = local_events(c("tool_execution_start", "tool_execution_end"))
   x = dispatch(s, list(tc("w"), tc("w", id = "c2")))
@@ -1080,7 +1083,8 @@ test_that("a length stop mid-call gives an error result and done(length) (INFRA-
   s = test_session()
   run_text(s, "go")
   expect_false(ran$yes)
-  expect_identical(s$messages[[2L]]$stop_reason, "length")
+  assistant = Filter(function(m) identical(m$role, "assistant"), s$messages)
+  expect_identical(assistant[[1L]]$stop_reason, "length")
   expect_true(tool_results(s)[[1L]]$is_error)
   expect_identical(s$status, "idle")
 })
@@ -1213,4 +1217,152 @@ test_that("nested sh, bg, script, write and edit calls meet every rules-like pol
   expect_false(file.exists(file.path(root, "secret.txt")))
   expect_identical(readLines(file.path(root, "notes.md")), "a")
   expect_identical(sum(ui$log$method == "permission"), 0L)
+})
+
+# ---------------------------------------------------------------- the size store (P32 T3, D-357)
+# No checkpointer snapshot sizes again (checkpoint = "off"), so the store shows what a call forgot.
+
+test_that("after a by-reference call, source() or a plugin's tool the gate walks again (D-357)", {
+  local_project()
+  local_permissive()
+  local_gptr_options(checkpoint = "off")
+  home = new.env(parent = globalenv())
+  home$keep = numeric(10)
+  local_tool("plug", function(input, ctx) "ran")
+  local_tool("look", function(input, ctx) "read", annotations = list(read_only = TRUE))
+  codes = c(source = "source(exprs = expression(1))")
+  if (requireNamespace("data.table", quietly = TRUE)) {
+    home$raw = list(t = list(data.table::data.table(a = 1:3), data.table::data.table(b = 1:3)))
+    codes = c(codes, index = "raw$t[[1]][, x := 1]",
+              set = "data.table::set(raw$t[[1]], j = 'y', value = 2)",
+              alias = "a = raw$t[[2]]\ndata.table::set(a, j = 'z', value = 3)")
+  }
+  runs = c(list(keep = list(tc("r", list(code = "y = sum(keep)")), tc("look"),
+                            tc("write", list(path = "a.txt", content = "a"))),
+                plug = list(tc("plug"))),
+           lapply(codes, function(code) list(tc("r", list(code = code)))))
+  n = local_calls("env_snap_size")
+  walks = integer()
+  for (nm in names(runs)) {
+    env_size_of(home$keep, home)
+    dispatch(test_session(home = home), runs[[nm]])
+    n0 = n()[["env_snap_size"]]
+    env_size_of(home$keep, home)
+    env_size_of(home$keep, home, fresh = TRUE)
+    walks[[nm]] = n()[["env_snap_size"]] - n0
+  }
+  # a snapshot keeps the size, as main's `previous` did; the gate walks once
+  expect_identical(walks, stats::setNames(as.integer(names(runs) != "keep"), names(runs)))
+  if (!is.null(home$raw)) {
+    expect_identical(lapply(home$raw$t, names), list(c("a", "x", "y"), c("b", "z")))
+  }
+})
+
+test_that("an error or an interrupt inside an in-place loop still forgets its target (D-357)", {
+  local_permissive()
+  local_gptr_options(checkpoint = "off")
+  n = local_calls("env_size_forget")
+  home = new.env()
+  loop = "for (k in names(parts)) {\n  parts[[k]] = c(parts[[k]], 1)\n  if (k == 'b') %s\n}"
+  for (stop_with in c("stop('boom')", "rlang::interrupt()")) {
+    home$parts = list(a = numeric(200), b = numeric(200))
+    a0 = rlang::obj_address(home$parts)
+    env_size_of(home$parts, home)
+    code = sprintf(loop, stop_with)
+    tryCatch(dispatch(test_session(home = home), list(tc("r", list(code = code)))),
+             interrupt = function(cnd) NULL)
+    expect_identical(lengths(home$parts), c(a = 201L, b = 201L))
+    expect_identical(rlang::obj_address(home$parts), a0)
+    expect_null(the$size_cur[[a0]] %||% the$size_old[[a0]])
+  }
+  expect_identical(n()[["env_size_forget"]], 2L)
+})
+
+test_that("a nested peter$ call forgets as a call of its own (D-357)", {
+  local_permissive()
+  local_gptr_options(checkpoint = "off")
+  home = new.env()
+  home$keep = numeric(10)
+  local_tool("inner", function(input, ctx) "x")
+  local_tool("outer", function(input, ctx) {
+    dispatch_nested("inner", json_obj(), ctx)
+    "ok"
+  }, annotations = list(read_only = TRUE))
+  env_size_of(home$keep, home)
+  dispatch(test_session(home = home), list(tc("outer")))
+  n = local_calls("env_snap_size")
+  env_size_of(home$keep, home, fresh = TRUE)
+  expect_identical(n()[["env_snap_size"]], 1L)
+})
+
+# --------------------------------------------------------------- one classification (P32 T5, D-359)
+
+test_that("an r call is classified once with built-in hooks only, again otherwise (D-359)", {
+  local_project()
+  local_permission_rules()
+  local_gptr_options(protect_size = 5e4)
+  home = new.env()
+  s = test_session(home = home)
+  seen = new.env()
+  local_policy("probe", function(call, ctx) {
+    seen$levels = c(seen$levels, call$risk$level)
+    NULL
+  })
+  local_policy("fix", function(call, ctx) {
+    if (identical(call$input$code, "x = 1")) {
+      list(decision = "modify", reason = "fix", input = list(code = "x = 2"))
+    }
+  })
+  hooks = list(
+    none = NULL,
+    modify = list(handler = function(event, ctx) {
+      list(decision = "modify", input = list(code = "rm(list = ls())"))
+    }),
+    assign = list(handler = function(event, ctx) {
+      home$keep = numeric(1e5)
+      NULL
+    }),
+    matcher = list(handler = function(event, ctx) NULL, matcher = "sh"),
+    policy = NULL)
+  n = local_calls("call_risk")
+  out = list()
+  for (nm in names(hooks)) {
+    home$keep = 1
+    seen$levels = NULL
+    h = hooks[[nm]]
+    id = if (!is.null(h)) {
+      hook_add("tool_call", h$handler, matcher = h$matcher, rank = 0L, source = "session",
+               session = session_data(s)$id)
+    }
+    n0 = n()[["call_risk"]]
+    x = dispatch(s, list(tc("r", list(code = if (nm == "policy") "x = 1" else "keep = 2"))))
+    if (!is.null(id)) hook_remove(id)
+    out[[nm]] = list(n = n()[["call_risk"]] - n0, levels = seen$levels,
+                     text = msg_text(x$msgs[[length(x$msgs)]]), keep = home$keep)
+  }
+  expect_identical(vapply(out, function(r) r$n, 0L),
+                   c(none = 1L, modify = 2L, assign = 2L, matcher = 2L, policy = 2L))
+  # the rewritten code is gated as what it is: level 4, denied, nothing removed
+  expect_identical(out$modify$levels, 4L)
+  expect_match(out$modify$text, "^Permission denied")
+  expect_identical(out$modify$keep, 1)
+  # the hook made `keep` big, so overwriting it is level 3, not the payload's 2
+  expect_identical(out$assign$levels, 3L)
+  expect_identical(out$assign$keep, 2)
+  expect_identical(home$x, 2)
+})
+
+test_that("a nested call's gate classifies its own input (D-359)", {
+  local_project()
+  local_permission_rules()
+  local_tool("inner", function(input, ctx) "x")
+  local_tool("outer", function(input, ctx) {
+    dispatch_nested("inner", json_obj(), ctx)
+    "ok"
+  }, annotations = list(read_only = TRUE))
+  n = local_calls(c("call_risk", "perm_check"))
+  x = dispatch(test_session(), list(tc("outer")))
+  expect_identical(msg_text(x$msgs[[1L]]), "ok")
+  # the outer call once, reused by its gate; the member its own risk and its gate's
+  expect_identical(n(), c(call_risk = 3L, perm_check = 2L))
 })

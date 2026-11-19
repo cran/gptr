@@ -166,6 +166,24 @@ test_that("gptr_user_dir() is tools::R_user_dir() and is created only on request
   expect_error(gptr_user_dir("home"), class = "gptr_error_invalid_argument")
 })
 
+test_that("gptr_user_dir() asks R_user_dir() again only when a variable it reads changes (P32)", {
+  n = 0L
+  real = tools::R_user_dir
+  local_mocked_bindings(R_user_dir = function(...) {
+    n <<- n + 1L
+    real(...)
+  }, .package = "tools")
+  base = withr::local_tempdir()
+  withr::local_envvar(R_USER_CONFIG_DIR = file.path(base, "one"))
+  expect_identical(gptr_user_dir(), file.path(base, "one", "R", "gptr"))
+  gptr_user_dir()
+  expect_identical(n, 1L)
+  withr::local_envvar(R_USER_CONFIG_DIR = file.path(base, "two"))
+  expect_identical(gptr_user_dir(), file.path(base, "two", "R", "gptr"))
+  expect_identical(gptr_user_dir("cache"), tools::R_user_dir("gptr", "cache"))
+  expect_identical(n, 4L)
+})
+
 test_that("path_norm() resolves symlinked ancestors, '..' and '~' for missing paths", {
   dir = path_norm(withr::local_tempdir())
   expect_identical(path_norm(file.path(dir, "a", "..", "b", "c.txt")), file.path(dir, "b", "c.txt"))
@@ -355,6 +373,37 @@ test_that("path_class() classes a vector as it classes each path alone, in bound
   Encoding(bytes) = "unknown"
   local_name_locale()
   expect_identical(path_class(c(p, bytes), root), rep(c("workspace", "protected"), 2L))
+})
+
+test_that("path_norm() of a vector equals path_norm_one() of each path (P32 review)", {
+  raw = withr::local_tempdir()
+  dir.create(file.path(raw, "sub"))
+  writeLines("x", file.path(raw, "f.txt"))
+  writeLines("x", fs_path(file.path(raw, "caf\u00e9")))
+  p = c(file.path(raw, "f.txt"), file.path(raw, "F.TXT"), paste0(raw, "/sub/"),
+        gsub("/", "\\", file.path(raw, "sub"), fixed = TRUE), file.path(raw, "sub", "..", "f.txt"),
+        file.path(raw, "no", "..", "x"), file.path(raw, "caf\u00e9"), "/", "~", "~/x", "rel.R",
+        "C:/x", "C:\\", "//host/share")
+  if (!is_windows()) {
+    file.symlink(file.path(raw, "f.txt"), file.path(raw, "ln"))
+    file.symlink(file.path(raw, "gone"), file.path(raw, "dl"))
+    p = c(p, file.path(raw, "ln"), file.path(raw, "dl"), file.path(raw, "ln", ".."))
+  }
+  expect_identical(path_norm(p), vapply(p, path_norm_one, "", USE.NAMES = FALSE))
+  local_name_locale()
+  expect_identical(path_norm(p), vapply(p, path_norm_one, "", USE.NAMES = FALSE))
+})
+
+test_that("path_class() resolves existing paths with no call per path (P32 review)", {
+  root = local_project()
+  calls = function(k) {
+    full = file.path(root, sprintf("f%03d.R", seq_len(k)))
+    file.create(full)
+    n = local_calls(c("path_norm_one", "path_lexical"))
+    expect_identical(unique(path_class(full, root)), "workspace")
+    n()
+  }
+  expect_identical(calls(2L), calls(40L))
 })
 
 test_that("path_class protects local credential directories and env files", {

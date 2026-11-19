@@ -435,6 +435,25 @@ test_that("without the classifier route a decision-only model is not_available (
   expect_identical(peter("Hello", model = "ollama/qwen3:1.7b"), "chatted")
 })
 
+test_that("an Ollama model its server reports decision-only is refused as one first (IC-74)", {
+  local_gw()
+  fx = ollama_fixture()
+  fx$`tev1:0.8b` = fx$`clef-flash:latest`
+  fx$`tev1:0.8b`$tag$name = "tev1:0.8b"
+  fx$`tev1:0.8b`$tag$model = "tev1:0.8b"
+  fx$`tev1:0.8b`$show$parameters = "num_ctx 2048"
+  local_ollama_server(fx)
+  settings_write("user", list(egress = list(ollama = "ack")))
+  catalog_reset(discovered = TRUE)
+  withr::defer(catalog_reset(discovered = TRUE))
+  # its type is known once the model is prepared, after the route was chosen; its window
+  # (2,048 tokens) is too small for the standard preset, which the run would refuse first
+  expect_identical(gateway_model_type("ollama/tev1:0.8b"), "chat")
+  cnd = expect_error(peter("Hello", model = "ollama/tev1:0.8b"),
+                     class = "gptr_error_not_available")
+  expect_match(conditionMessage(cnd), "decision-only (classifier) model", fixed = TRUE)
+})
+
 # ---- Task 9: gateway_run(), terminal conditions, builtin:gateway, router.call ---------------
 
 # The text of every content block of a message, context blocks included
@@ -700,6 +719,8 @@ test_that("gptr.prompt_secrets = \"ask\" asks first; a no sends nothing", {
   cnd = expect_error(peter(txt, model = fake, envir = new.env()),
                      class = "gptr_error_invalid_argument")
   expect_identical(cnd$arg, "prompt")
+  # the person's no: the console prints it as a notice, not an error (D-307)
+  expect_true(cnd$declined)
   expect_false(grepl(key, conditionMessage(cnd), fixed = TRUE))
   expect_match(box$question, "secret-looking value", fixed = TRUE)
   expect_true(box$default)
@@ -1171,7 +1192,8 @@ test_that("System 1 arguments are refused on a conversational route (D-250)", {
     expect_identical(cnd$arg, arg)
     expect_match(conditionMessage(cnd), paste0("`", arg, "` shapes a System 1 decision"),
                  fixed = TRUE)
-    expect_match(conditionMessage(cnd), "model = jev runs it through a chat model", fixed = TRUE)
+    expect_match(conditionMessage(cnd), "model = \"jev\" runs it through a chat model",
+                 fixed = TRUE)
   }
   expect_length(fake_requests(fake), 0L)
   # the default threshold, and an explicit 0.5, are no System 1 request
@@ -1194,6 +1216,19 @@ test_that("System 1 arguments are refused on a conversational route (D-250)", {
   local_gptr_options(system1 = "emulate:fake/fake-1")
   expect_error(ask$choices(new.env()), class = "gptr_error_invalid_argument")
   expect_length(fake_requests(fake), 2L)
+})
+
+test_that("System 1 arguments with an unknown model name the unknown model (D-322)", {
+  local_gw()
+  fake = local_fake_provider(list("ok"))
+  # the id a decision's meta reports, which the catalog may not list yet
+  cnd = expect_error(peter("Is it fine?", c("ok", "bad"), model = "jev-1.14.0",
+                           choices = c("yes", "no")), class = "gptr_error_unknown_model")
+  expect_false(grepl("conversational", conditionMessage(cnd), fixed = TRUE))
+  s = peter("Start.", model = fake, envir = new.env())
+  expect_error(s |> peter("Which?", model = "nosuch/nosuch-1", levels = c("lo", "hi")),
+               class = "gptr_error_unknown_model")
+  expect_length(fake_requests(fake), 1L)
 })
 
 test_that("gateway_model_ref() and router_model() keep colon ids and thinking levels (IC-74)", {
@@ -1516,7 +1551,7 @@ test_that("a call refused before its run changes neither the session nor gptr_la
   expect_identical((s |> peter("second"))$text, "two")
   expect_identical(seen$n, 0L)
   sent = fake_requests(fake)[[2L]]$messages
-  expect_identical(vapply(sent, function(m) m$role, ""), c("user", "assistant", "user"))
+  expect_identical(vapply(sent, function(m) m$role, ""), c("user", "operator", "assistant", "user"))
   expect_false(any(grepl("UNSENT", vapply(sent, msg_text, ""), fixed = TRUE)))
   # a spec the refused call replaced comes back
   script = gptr_fake_provider(list("hi", "corp answer"), name = "corp")
@@ -1761,6 +1796,24 @@ test_that("a named dot that abbreviates an argument warns and stays context (D-2
   expect_no_warning(peter("x", mod = lm(mpg ~ wt, mtcars), m = mtcars, data = mtcars,
                           a = list(1), p = "a title", model = fake))
   expect_identical(fake$log$n, 5L)
+})
+
+test_that("a named dot that names an agent() option warns and stays context (D-322)", {
+  local_gw()
+  fake = local_fake_provider(as.list(paste("reply", 1:4)))
+  cnd = expect_warning(peter("Count rows of d", backend = "cli", model = fake),
+                       class = "gptr_warning_partial_name")
+  expect_match(conditionMessage(cnd), paste0("`backend =` is attached as a context object: it is ",
+                                             "an agent() option, not a peter() argument."),
+               fixed = TRUE)
+  expect_match(conditionMessage(cnd), "agents = list(<name> = agent(backend = ...))", fixed = TRUE)
+  expect_warning(peter("x", objects = "d", model = fake), "`objects =`", fixed = TRUE,
+                 class = "gptr_warning_partial_name")
+  expect_warning(peter("x", export = "fit", model = fake), "`export =`", fixed = TRUE,
+                 class = "gptr_warning_partial_name")
+  # a value that is no option's, and other names, stay quiet context
+  expect_no_warning(peter("x", export = mtcars, file = "a.csv", name = "Bob", model = fake))
+  expect_identical(fake$log$n, 4L)
 })
 
 # Task 12: append

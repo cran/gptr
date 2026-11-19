@@ -13,7 +13,9 @@ peter(..., model = NULL, mode = NULL, skills = NULL, plugins = NULL,
       .stdin = FALSE)
 }
 \arguments{
-\item{...}{A session to continue, the prompt, and context objects.}
+\item{...}{A session to continue, the prompt, and context objects. A decision model reads a
+named object under its name (\code{text = x}) and any other as \code{input}, so its answers and cache
+entries never depend on how a variable is named or subset.}
 
 \item{model}{A model name (\code{sonnet}, \code{"anthropic/claude-sonnet-5-5"}), a provider or router spec
 such as \code{\link[=gptr_fake_provider]{gptr_fake_provider()}}, or \code{NULL} for the configured default. A call made by the
@@ -45,10 +47,14 @@ Each child gets its element alone as \code{.x}, a named list of one attached as 
 \code{.opts = list(context = "none")}, which would drop it, is refused. A child that succeeds
 keeps only the values it returned with \code{\link[=gptr_return]{gptr_return()}}, so they must be self-contained.}
 
-\item{choices, levels, threshold}{System 1 answer shape, for a decision model (\code{jev},
-\code{"ollama/clef-flash"}; after \code{gptr_config(system1 = "emulate:<ref>")}, \code{model = jev} runs it
-through a chat model). A conversational model refuses them, \code{min_confidence} and \code{uncertain}
-(\code{threshold} only when it is not 0.5) rather than ignore them. \code{choices} given as a factor, or
+\item{choices, levels, threshold}{System 1 answer shape, for a decision model (\code{"jev"},
+\code{"ollama/clef-flash"}; after \code{gptr_config(system1 = "emulate:<ref>")}, \code{model = "jev"} runs
+it through a chat model). The default is a logical \code{gptr_decision}, TRUE when P(yes) is at
+least \code{threshold}; \code{choices} give a \code{gptr_choice} of labels; ordered \code{levels} give a
+\code{gptr_score}, the expected 0-based level (0 to k - 1), whose level probabilities
+\code{gptr_prob(x, "probabilities")} returns. A conversational model refuses them,
+\code{min_confidence} and \code{uncertain} (\code{threshold} only when it is not 0.5) rather than ignore
+them. \code{choices} given as a factor, or
 \code{.opts = list(output = "factor")}, return a plain factor with those levels and no
 probabilities or confidence.}
 
@@ -119,8 +125,9 @@ unnamed string literal, else the first unnamed length-1 character value), and co
 (unnamed ones are labeled by their expression, named ones by name). Conversational context
 bindings refer to objects where they live; descriptions are budgeted separately from
 in-memory R computation. Every other argument is matched by its exact name only: a named
-object whose name abbreviates one and whose value fits it, such as \code{mo = "plan"}, stays context
-and warns (\code{gptr_warning_partial_name}).
+object whose name abbreviates one and whose value fits it, such as \code{mo = "plan"}, or a string
+named as an \code{\link[=gptr_agent]{gptr_agent()}} option, such as \code{export = "fit"}, stays context and warns
+(\code{gptr_warning_partial_name}).
 
 A literal prompt gets \code{{name}} interpolation from \code{envir} (atomic vectors of 1 to 50 values;
 \verb{\{\{} and \verb{\}\}} are literal braces); \code{.opts = list(interpolate = FALSE)} switches it off.
@@ -148,10 +155,11 @@ Existing sessions, explicit or configured models and \code{.stdin = TRUE} skip s
 login is not proof of online access or subscription billing. See
 \code{vignette("interactive-console", package = "gptr")}.
 
-The name honors Peter Naur's work on readable language definitions and Peter Cathcart
-Wason's research with Jonathan Evans on reasoning. In Naur's spirit, gptr records sessions as
-runnable documents. See \code{vignette("why-peter", package = "gptr")} for the history and
-sources. A user object named \code{peter} hides the gateway; call \code{gptr::peter()} then.
+gptr reads as a grammar for Peter, after Peter Naur and Peter Cathcart Wason. In the spirit of
+Naur's readable language definitions, gptr records sessions as runnable documents; Wason's
+reasoning research with Jonathan Evans inspires its System 1 and System 2 roles. See
+\code{vignette("why-peter", package = "gptr")} for the history and sources. A user object named
+\code{peter} hides the gateway; call \code{gptr::peter()} then.
 }
 \section{The interactive console}{
 
@@ -179,15 +187,17 @@ backslash continues a line;
 In CRAN's R for macOS in a terminal a pasted block is one input: its lines join the first one
 and \code{... } waits for Enter (text typed there is added); a pasted fence or \verb{"""} block is read
 up to its closer at once, a block pasted at an approval or a choice is kept in the console
-history and the question asked again, and one pasted at the pause menu's \code{? Steer} or
-\code{? Follow-up} is the whole text. A last pasted line without a newline waits for Enter at the
+history and the question asked again, and one pasted at the pause menu's \verb{steer> } or
+\verb{next> } is the whole text. A last pasted line without a newline waits for Enter at the
 next prompt, so a two-line paste without a final newline answers a question with its first
 line. Elsewhere (Homebrew or conda R, Linux terminals, RStudio, R.app, Positron, Windows) pasted
 lines arrive one at a time, as typed lines do (at a question the first one answers it); wrap a
 multi-line paste in \verb{"""}. Lines typed, pasted or run from a
 script before a question (an approval, a choice) appeared never answer it: while an answer
 runs they are queued for the agent as \code{type_ahead} says (below; a /command or !code line waits
-for the next prompt), otherwise they go to the console history. Answer after the prompt.
+for the next prompt), otherwise they go to the console history. Answer after the prompt, which
+is indented two columns under the question: only what you send to the agent starts at the left
+edge, as \verb{peter> }, \verb{steer> } or \verb{next> }.
 
 What you type while peter works, and the key that pauses it, depend on the console:
 
@@ -203,37 +213,37 @@ Windows Rgui, Jupyter \tab the next input \tab none: Esc or interrupt stops \cr
 Rscript, pipes, knitr \tab nothing; \code{.stdin = TRUE} reads the pipe \tab none
 }
 
-In terminal R and an IDE's Terminal tab what you type while peter works is a draft on the
-bottom row, under the transcript, so it never mixes into the answer; a block pasted there is
-one message where the terminal supports bracketed paste. Enter sends it as a steer: the agent
-reads it at its next step boundary, when the response in flight ends after the results of all
-its tool calls (an answer about to end gets one more request), and it then shows as your own
-line. Tab sends it as a follow-up: the next
-prompt, sent as its own run once the answer ends. \code{type_ahead = "follow_up"} (\code{\link[=gptr_config]{gptr_config()}})
-swaps the two keys. A draft that starts with \code{/} or \code{!} is always a follow-up, so \verb{/command}
-and \code{!code} lines run at the next prompt, in the order typed. The bottom row counts what is
-queued; Up on an empty draft takes back the newest message not yet delivered, to edit and send
-again, and Ctrl-U clears the draft. A question (an approval, a choice) waits until typing
-pauses for a second, or three while the draft has text, and the draft stays: through
-questions, Ctrl-C and the pause menu, and to the next prompt, where Enter sends it. Keys typed
-while R code runs in this process (the \code{r} tool) show when it returns. Such code that reads
-the terminal through \code{readline()} or \code{menu()} inside another function shows only that read's
-prompt (the text printed before it shows when the code returns, the typed answer never), and
-Ctrl-C at that read aborts the answer instead of pausing it. A steer the answer did not take
-(it ended first) is the next prompt; after an abort or an error nothing queued is sent: the
-queued text and the draft go to the console history, and Up recalls them. Under
-TERM=dumb or in ESS a line typed with Enter is queued as \code{type_ahead} says. On the CLI routes
-(\code{claude-cli}, \code{codex}) the agent reads a steer after the CLI's answer, which is often the
-whole run.
+In terminal R and an IDE's Terminal tab what you type while peter works is a draft on the bottom
+row, under the transcript, so it never mixes into the answer; a block pasted there is one message
+where the terminal supports bracketed paste. Enter sends it as a steer and writes it into the
+transcript at once, as \verb{steer> <text>}: the agent reads it at its next step boundary, when the
+response in flight ends after the results of all its tool calls (an answer about to end gets one
+more request). Tab sends it as a follow-up, written as \verb{next> <text>}: the next prompt, sent as
+its own run once the answer ends. \code{type_ahead = "follow_up"} (\code{\link[=gptr_config]{gptr_config()}}) swaps the two
+keys. A draft that starts with \code{/} or \code{!} is always a follow-up, so \verb{/command} and \code{!code} lines
+run at the next prompt, in the order typed. The bottom row counts what is queued (\verb{1 steer queued}); Up on an empty draft takes back the newest message not yet delivered, to edit and send
+again, and Ctrl-U clears the draft. A question (an approval, a choice) waits until typing pauses
+for a second, or three while the draft has text, and the draft stays: through questions, Ctrl-C
+and the pause menu, and to the next prompt, where Enter sends it. Keys typed while R code runs in
+this process (the \code{r} tool) show when it returns. Such code that reads the terminal through
+\code{readline()} or \code{menu()} inside another function shows only that read's prompt (the text printed
+before it shows when the code returns, the typed answer never), and Ctrl-C at that read aborts
+the answer instead of pausing it. A steer the answer did not take (it ended first) is the next
+prompt; after an abort or an error nothing queued is sent: the queued text and the draft go to
+the console history, and Up recalls them. Under TERM=dumb or in ESS a line typed with Enter is
+queued as \code{type_ahead} says. On the CLI routes (\code{claude-cli}, \code{codex}) the agent reads a steer
+after the CLI's answer, which is often the whole run: once the run has sent its request, the
+receipt says so, \verb{(after the CLI's answer)}; a steer sent before the first request goes with it.
 
-RStudio, R.app, Positron and Windows consoles hold what is typed until R reads again. In
-RStudio, R.app and Windows consoles a line typed while peter works is the next prompt, one
-prompt per line, unless a question comes first: it reads the line, queues it as \code{type_ahead}
-says and asks again. Positron's console keeps typed text as R code, which runs after \code{peter()}
-returns, and clears it at Ctrl-C. To steer in these consoles, pause and press \code{s} (Windows'
-Rgui cannot pause). In RStudio an Esc first closes RStudio's own completion list, if open, then
-clears a line being typed, so the menu comes at the next Esc. During \code{peter("...")} at R's
-prompt, outside the chat, typed lines stay R's next input.
+RStudio, R.app, Positron and Windows consoles hold what is typed until R reads again. In RStudio,
+R.app and Windows consoles a line typed while peter works is the next prompt, one prompt per
+line, unless a question comes first: it reads the line, queues it as \code{type_ahead} says and asks
+again. Positron's console keeps typed text as R code, which runs after \code{peter()} returns, and
+clears it at Ctrl-C. To steer in these consoles, pause and press \code{s} (Windows' Rgui cannot
+pause), as their banner says: \verb{esc, then s, to steer} in RStudio and R.app,
+\verb{ctrl-c, then s, to steer} in Positron and Windows' Rterm. In RStudio an Esc first closes
+RStudio's own completion list, if open, then clears a line being typed, so the menu comes at the
+next Esc. During \code{peter("...")} at R's prompt, outside the chat, typed lines stay R's next input.
 
 Tab completes only after \code{@} (objects, then files), \verb{@obj$} (its members), \verb{peter$}, a leading
 \code{/} (commands) and on a \code{!} or \verb{!!} line (R code), never in plain text: in terminal R, R in an
@@ -247,12 +257,12 @@ adds closing brackets and quotes unless \code{insert_matching} is off, and opens
 
 The pause key opens a pause menu while an answer runs, with the keys \code{s} steer, \code{f} follow-up,
 \code{c} continue, \code{a} abort and, for a foreground call (a chat turn included) when available, \code{b}
-background. \code{s} and \code{f} ask for the text and queue it as Enter and Tab do; in a \code{peter("...")}
-call a follow-up is sent when the agent would otherwise stop. A key typed right after the pause
-key answers the menu. Continuing leaves the work as if it had not paused, and pressing the
-pause key again aborts. Abort keeps the partial session; what you queued and the draft go to
-the history, unsent. Background returns to the chat prompt and keeps the run: what was
-queued for after the answer and the draft go to the history, unsent, as after an abort, and
+background. \code{s} and \code{f} read the text at \verb{steer> } and \verb{next> } and queue it as Enter and Tab do;
+in a \code{peter("...")} call a follow-up is sent when the agent would otherwise stop. A key typed
+right after the pause key answers the menu. Continuing leaves the work as if it had not paused,
+and pressing the pause key again aborts. Abort keeps the partial session; what you queued and the
+draft go to the history, unsent. Background returns to the chat prompt and keeps the run: what
+was queued for after the answer and the draft go to the history, unsent, as after an abort, and
 another prompt steers the running session. Nothing runs it while the chat waits for input: use
 \code{!!gptr::gptr_wait(gptr::gptr_last())} there to continue it, its answer then shown as a prompt's
 and Enter steering it. Under Rscript, background runs advance only inside blocking gptr calls.
@@ -278,6 +288,17 @@ A pipe such as \code{session |> peter("Explain the result.")} adds work to the s
 and kept workspace. Use \code{\link[=gptr_fork]{gptr_fork()}} to branch explicitly. The last turn's answer is
 \code{session$text}; \code{session$value} is the newest R value selected by \code{\link[=gptr_return]{gptr_return()}} in any turn,
 so a turn that selects none keeps it. Agent-created objects remain in \code{envir}.
+}
+
+\section{Finding APIs}{
+
+Inside agent R code, \code{peter$search("provider setup")} searches callable members, skills, tools
+and gptr's public APIs and help topics; API rows follow the members, skills and tools it finds
+and fill the rows they leave free. \code{peter$help("gptr")} lists the functions and topics;
+\code{peter$help("gptr::gptr_mcp_add")} reads installed help. Add \code{source = TRUE} for bounded
+function-definition text, without executing it. Private source requires an explicit name
+such as \code{peter$help("gptr:::member_help", source = TRUE)}; private functions are not supported
+APIs. Documentation and source are loaded on demand rather than added to every prompt.
 }
 
 \examples{

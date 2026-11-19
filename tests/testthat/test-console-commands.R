@@ -135,9 +135,10 @@ test_that("commands pass the input event (source repl): recorded, handled or tra
   expect_identical(got$recorded, c("/mode auto", "/mode plan", "/model opus"))
 })
 
-# /help's text in console class `cls` of front end `fe`, its reader completing or not
+# /help's text in console class `cls` of front end `fe`, its reader completing or not, off Windows
 help_text = function(cls = "T", fe = "terminal", complete = TRUE) {
-  local_mocked_bindings(console_class = function() cls, front_end = function() fe)
+  local_mocked_bindings(console_class = function() cls, front_end = function() fe,
+                        is_windows = function() FALSE)
   rs = repl_state(NULL, new.env())
   rs$reader = list(complete = complete)
   run_command(rs, "/help")$out
@@ -174,7 +175,7 @@ test_that("/help's keys follow the console, as the banner does (review of Tasks 
     expect_false(grepl(w, rstudio, fixed = TRUE), info = w)
   }
   for (w in c("tab after ! or /, complete the word", "esc pause the answer",
-              "A line typed while peter works is the next prompt.")) {
+              "Lines typed while peter works run after its answer; esc, then s, to steer.")) {
     expect_true(grepl(w, rstudio, fixed = TRUE), info = w)
   }
   # Positron: no completion, and typed text waits as R code, as its banner says
@@ -606,6 +607,8 @@ test_that("commands of later plans answer when their plan is absent", {
   expect_identical(run_command(rs, "/mcp")$out, "MCP is not available.")
   expect_identical(run_command(rs, "/doc analysis.R")$out,
                    "Binding a document needs gptr_doc(), which is not available.")
+  local_mocked_bindings(ns_fun = function(name) function(path) invisible(NULL))
+  expect_match(run_command(rs, "/doc nb.ipynb")$out, "console turns are not recorded into it")
   expect_identical(run_command(rs, "/retry")$out, "There is no answer to retry.")
 })
 

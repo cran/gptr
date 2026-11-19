@@ -167,8 +167,8 @@ test_that("the core setting specs cover contract 11.2 and validate their values 
     "version", "model", "small_model", "system1", "mode", "preset", "tools", "permissions",
     "context", "record", "replay", "transcript", "plugins", "filters", "skills", "mcp",
     "subagents", "output_tokens", "plot", "budget", "cache", "compactor", "compact_at",
-    "checkpoint", "doc", "cache_commit", "ui", "frontend", "type_ahead", "store", "evaluator",
-    "providers", "egress"))
+    "checkpoint", "undo", "doc", "cache_commit", "ui", "frontend", "type_ahead", "store",
+    "evaluator", "providers", "egress"))
   expect_true(all(vapply(specs, inherits, NA, what = "gptr_setting")))
   by_name = stats::setNames(specs, names)
   expect_identical(by_name$type_ahead$default, "steer")
@@ -658,6 +658,24 @@ test_that("dotted keys read nested objects and their own options", {
   expect_identical(setting_get("subagents.max_depth"), 2L)
 })
 
+test_that("the undo setting holds the object undo limits, its fields in every layer (D-370)", {
+  skip_on_cran()
+  local_gw()
+  expect_identical(ckpt_limits(), list(capture_max = 1e8, memory = 1e9, disk = 2e9, turns = 20L))
+  withr::local_options(gptr.undo.memory = 7)
+  expect_identical(ckpt_limits()$memory, 7)
+  cfg = gptr_config()
+  expect_identical(cfg$undo, list(capture_max = 1e8, memory = 7, disk = 2e9, turns = 20L))
+  expect_identical(unname(attr(cfg, "sources")["undo"]), "option")
+  gptr_config(undo = list(memory = 5), .scope = "session")
+  expect_identical(ckpt_limits(), list(capture_max = 1e8, memory = 5, disk = 2e9, turns = 20L))
+  expect_output(print(gptr_config()),
+                "undo +capture_max=1e\\+08, memory=5, disk=2e\\+09, turns=20 +\\[session\\]")
+  cnd = expect_error(gptr_config(undo = list(memory = -1), .scope = "session"),
+                     class = "gptr_error_invalid_argument")
+  expect_identical(cnd$arg, "undo.memory")
+})
+
 test_that("settings_effective() reports each key with its layer and prints it", {
   skip_on_cran()
   proj = local_gw()
@@ -963,6 +981,11 @@ test_that("replay_guard() refuses providers that call a remote model, in replay 
                        auth = "CORP_LLM_KEY",
                        models = list(list(id = "corp-large", context = 128000)))
   expect_error(replay_guard(corp), class = "gptr_error_not_recorded")
+  # outside a .gptr/ workspace the records of another R session are gone: say why
+  local_mocked_bindings(workspace_dir = function(path = getwd()) NULL)
+  expect_error(replay_guard(corp, "System 1 call"),
+               "Outside a .gptr/ workspace.*gptr_init[(]\".\"[)]",
+               class = "gptr_error_not_recorded")
   withr::local_envvar(GPTR_REPLAY = "auto")
   expect_invisible(replay_guard(corp))
 })
@@ -993,6 +1016,24 @@ test_that("following the egress hint keeps the acknowledgements already given", 
   settings_write("user", list(egress = list(anthropic = "ack")))
   eval(parse(text = cnd$how_to_ack))
   expect_identical(settings_read("user")$egress, list(anthropic = "ack", corp = "ack"))
+})
+
+test_that("an interactive no says nothing was sent and how to go on (D-307)", {
+  skip_on_cran()
+  local_gw()
+  local_gptr_options(interactive = TRUE)
+  local_mocked_bindings(gptr_confirm = function(question, default = FALSE) FALSE)
+  # the same words whatever asked: a prompt, or a model listing, which sends no prompt
+  cnd = expect_error(egress_check("corp"), class = "gptr_error_egress")
+  expect_true(cnd$declined)
+  expect_identical(conditionMessage(cnd), paste0(
+    "Not sent: sending session context to corp was declined.\n",
+    "Answer y when asked again to allow it, or choose another model."))
+  expect_length(parse(text = cnd$how_to_ack), 1L)
+  # the console prints the person's own no as a dim notice, not as an error
+  withr::local_options(cli.num_colors = 1L)
+  out = utils::capture.output(repl_error(cnd))
+  expect_identical(out[[1L]], "Not sent: sending session context to corp was declined.")
 })
 
 test_that("an interactive yes records the acknowledgement at user scope", {

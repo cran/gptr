@@ -289,6 +289,132 @@ test_that("a call served to a CLI route is checkpointed; each change is undone o
   expect_identical(readLines(file.path(proj, "R", "a.R")), "a = 1")
 })
 
+test_that("a served call binds the risk of its final input, with a pump and idle (D-358)", {
+  proj = local_project()
+  off = gptr_register(gptr_hook("tool_call", function(event, ctx) {
+    if (identical(event$input$code, "sum(1)")) {
+      list(decision = "modify", input = list(code = "writeLines(\"a\", \"out.txt\")"))
+    }
+  }))
+  withr::defer(off())
+  seen = new.env()
+  before = checkpoint_before
+  local_mocked_bindings(checkpoint_before = function(run, call, ctx) {
+    seen$categories = call$risk$categories
+    before(run, call, ctx)
+  })
+  for (pumped in c(TRUE, FALSE)) {
+    seen$categories = NULL
+    x = serve_in_run(function(event, ctx) {
+      if (!pumped) local_mocked_bindings(mcp_pumped = function(run) FALSE)
+      list(res = mcp_dispatch_local(r_call("sum(1)"), ctx$session)$result, s = ctx$session)
+    })
+    expect_false(x$out$res$isError)
+    expect_true("file_write" %in% seen$categories)
+    ck = Filter(function(e) identical(e$custom_type, "gptr.checkpoint"),
+                session_data(x$out$s)$entries)
+    files = unlist(lapply(ck, function(e) e$data$fragments$files$files), recursive = FALSE)
+    expect_identical(vapply(files, function(f) f$path, ""), "out.txt")
+    expect_true(file.exists(file.path(proj, "out.txt")))
+    gptr_rewind(x$out$s, 0)
+    expect_false(file.exists(file.path(proj, "out.txt")))
+  }
+})
+
+test_that("a served tool whose risk record is invalid or fails is gated at level 3 (D-358)", {
+  box = new.env()
+  odd = gptr_tool("oddrisk", "Has an odd risk record.",
+                  parameters = list(type = "object", properties = json_obj()),
+                  risk = function(input, ctx) box$risk %||% stop("no record"),
+                  execute = function(input, ctx) "ran")
+  seen = new.env()
+  offs = list(gptr_register(odd), gptr_register(gptr_policy("probe", function(call, ctx) {
+    if (identical(call$name, "oddrisk")) seen$levels = c(seen$levels, call$risk$level %||% NA)
+    NULL
+  })))
+  withr::defer(for (off in offs) off())
+  msg = mcp_test_msg("tools/call", list(name = "oddrisk", arguments = json_obj()))
+  serve = function(s) mcp_dispatch_local(msg, s)$result$content[[1L]]$text
+  s = peter("hello", model = local_fake_provider(list("ok")), envir = new.env(), mode = "auto")
+  for (risk in list(list(), NULL)) {
+    box$risk = risk
+    seen$levels = NULL
+    out = serve(s)
+    for (pumped in c(TRUE, FALSE)) {
+      x = serve_in_run(function(event, ctx) {
+        if (!pumped) local_mocked_bindings(mcp_pumped = function(run) FALSE)
+        serve(ctx$session)
+      })
+      out = c(out, x$out)
+    }
+    expect_identical(out, rep("ran", 3L))
+    expect_identical(seen$levels, rep(3L, 3L))
+  }
+})
+
+test_that("a served r call is classified once with built-in hooks only, pumped and idle (D-359)", {
+  local_project()
+  local_gptr_options(protect_size = 5e4)
+  hooks = list(
+    none = NULL,
+    modify = list(handler = function(event, ctx) {
+      list(decision = "modify", input = list(code = "rm(list = ls())"))
+    }),
+    assign = list(handler = function(event, ctx) {
+      assign("keep", numeric(1e5), envir = ctx$envir)
+      NULL
+    }),
+    matcher = list(handler = function(event, ctx) NULL, matcher = "sh"),
+    policy = NULL)
+  got = new.env()
+  offs = list(gptr_register(gptr_policy("probe", function(call, ctx) {
+    if (identical(call$name, "r")) got$levels = c(got$levels, call$risk$level)
+    NULL
+  })), gptr_register(gptr_policy("fix", function(call, ctx) {
+    if (identical(call$input$code, "x = 1")) {
+      list(decision = "modify", reason = "fix", input = list(code = "x = 2"))
+    }
+  })))
+  withr::defer(for (off in offs) off())
+  n = local_calls("call_risk")
+  out = list()
+  for (pumped in c(TRUE, FALSE)) for (nm in names(hooks)) {
+    if (nm == "policy" && !pumped) next
+    got$levels = got$row = NULL
+    # a denial blocks a pumped run, which then signals it
+    tryCatch(serve_in_run(function(event, ctx) {
+      if (!pumped) local_mocked_bindings(mcp_pumped = function(run) FALSE)
+      assign("keep", 1, envir = ctx$envir)
+      h = hooks[[nm]]
+      if (!is.null(h)) {
+        id = hook_add("tool_call", h$handler, matcher = h$matcher, rank = 0L, source = "session",
+                      session = session_data(ctx$session)$id)
+        on.exit(hook_remove(id), add = TRUE)
+      }
+      n0 = n()[["call_risk"]]
+      code = if (nm == "policy") "x = 1" else "keep = 2"
+      res = mcp_dispatch_local(r_call(code), ctx$session)$result
+      got$row = list(n = n()[["call_risk"]] - n0, text = res$content[[1L]]$text,
+                     keep = ctx$envir$keep, x = ctx$envir$x)
+    }), gptr_error_permission = function(e) NULL)
+    out[[paste(if (pumped) "pumped" else "idle", nm)]] = c(got$row, list(levels = got$levels))
+  }
+  expect_identical(vapply(out, function(r) r$n, 0L),
+                   c("pumped none" = 1L, "pumped modify" = 2L, "pumped assign" = 2L,
+                     "pumped matcher" = 2L, "pumped policy" = 2L, "idle none" = 1L,
+                     "idle modify" = 2L, "idle assign" = 2L, "idle matcher" = 2L))
+  for (route in c("pumped", "idle")) {
+    # the rewritten code is gated as what it is: level 4, denied, nothing removed
+    expect_identical(out[[paste(route, "modify")]]$levels, 4L)
+    expect_match(out[[paste(route, "modify")]]$text, "^Permission denied")
+    expect_identical(out[[paste(route, "modify")]]$keep, 1)
+    # the hook made `keep` big, so overwriting it is level 3, not the payload's 2
+    expect_identical(out[[paste(route, "assign")]]$levels, 3L)
+    expect_identical(out[[paste(route, "assign")]]$keep, 2)
+  }
+  expect_identical(out[["pumped policy"]]$x, 2)
+})
+
 test_that("IC-53 covers a call served to a CLI route: control guard and one-shot grants (D-192)", {
   guarded = gptr_tool("guarded", "Reaches a control export the way model code can.",
                       parameters = list(type = "object", properties = json_obj()),
@@ -389,22 +515,75 @@ test_that("a fork's served calls evaluate in its overlay; a plan-mode parent sta
   expect_false(res$isError)
   expect_identical(get("y_child", envir = session_home(f), inherits = FALSE), 42)
   expect_false(exists("y_child", envir = x$envir, inherits = FALSE))
-  # at an idle console a plan-mode session has no run, hence no scratch overlay (IC-15): P11's
-  # plan policy refuses every r call then
+  # at an idle console a plan-mode session has no run: a read-only r call evaluates in a fresh
+  # scratch overlay of its home (IC-15, D-351), and anything that changes something is refused
   p = local_served_session("plan")
-  for (code in c("saveRDS(d, 'd.rds')", "nrow(d)")) {
-    res = mcp_dispatch_local(r_call(code), session_data(p$session)$id)$result
-    expect_true(res$isError)
+  id = session_data(p$session)$id
+  res = mcp_dispatch_local(r_call("z = nrow(d)\nz"), id)$result
+  expect_false(res$isError)
+  expect_match(res$content[[1L]]$text, "32", fixed = TRUE)
+  expect_false(exists("z", envir = p$envir, inherits = FALSE))
+  for (code in c("saveRDS(d, 'd.rds')", "d$x = 1", "d <<- 1", "assign('zz', 1, globalenv())")) {
+    res = mcp_dispatch_local(r_call(code), id)$result
+    expect_true(res$isError, label = code)
     expect_match(res$content[[1L]]$text, "plan mode", fixed = TRUE)
+    # no allow rule loosens plan mode, so none is offered
+    expect_false(grepl("gptr_permissions", res$content[[1L]]$text, fixed = TRUE))
   }
   expect_false(file.exists("d.rds"))
+  expect_false(exists("zz", envir = globalenv(), inherits = FALSE))
+  expect_identical(p$envir$d, mtcars)
+})
+
+test_that("a plan-mode served r call runs a nested read-only sh call; a writing one is refused", {
+  skip_on_cran()
+  root = local_project(files = list("note.txt" = "hello"))
+  p = local_served_session("plan")
+  id = session_data(p$session)$id
+  served = function(code) mcp_dispatch_local(r_call(code), id)$result
+  # the nested gate reads the call's overlay as the plan policy does for the call itself (D-351)
+  for (cmd in c("echo hi", "ls", "cat note.txt")) {
+    res = served(paste0("peter$sh('", cmd, "')$stdout"))
+    expect_false(res$isError, label = cmd)
+  }
+  expect_match(served("peter$sh('cat note.txt')$stdout")$content[[1L]]$text, "hello", fixed = TRUE)
+  for (code in c("peter$sh('touch made.txt')", "x = 'touch'; peter$sh(paste(x, 'made.txt'))",
+                 "peter$script('made.R')")) {
+    res = served(code)
+    expect_true(res$isError, label = code)
+    expect_match(res$content[[1L]]$text, "plan mode", fixed = TRUE)
+    expect_false(grepl("scratch environment", res$content[[1L]]$text, fixed = TRUE))
+  }
+  expect_false(file.exists(file.path(root, "made.txt")))
+})
+
+test_that("a served refusal offers what a person can do, never an allow rule that cannot work", {
+  local_gptr_options(quiet = FALSE)
+  y = local_served_session("manual")
+  text = function(code) {
+    mcp_dispatch_local(r_call(code), y$session)$result$content[[1L]]$text
+  }
+  out = utils::capture.output({
+    asked = text("a = 2")
+    critical = text("unlink('/gptr-none-x')")
+  })
+  expect_match(asked, paste("Ask the user to run it at the R prompt or to allow it with",
+                            "gptr_permissions(allow = ...). Nothing in this call ran."),
+               fixed = TRUE)
+  expect_match(critical, "a critical action (level 4); nobody can approve it", fixed = TRUE)
+  expect_match(critical, "Ask the user to run it at the R prompt. Nothing in this call ran.",
+               fixed = TRUE)
+  expect_false(grepl("gptr_permissions", critical, fixed = TRUE))
+  # the person's notice offers the rule only for the call it can allow
+  notices = gsub("\\s+", " ", paste(out, collapse = " "))
+  expect_identical(lengths(regmatches(notices, gregexpr("Allow it with", notices))), 1L)
 })
 
 test_that("a served call asks a person only while a pump runs (IC-57)", {
   seen = new.env()
   seen$perm = 0L
   local_mocked_bindings(
-    perm_check = function(call, run) {
+    perm_check = function(call, run, ...) {
       seen$perm = seen$perm + 1L
       list(decision = "allow", reason = "")
     },
@@ -763,6 +942,18 @@ test_that("the token of gptr_mcp_serve()'s session is revoked when that session 
   expect_null(mcp_token_lookup(bearer))
 })
 
+test_that("an idle refusal's notice starts a row of its own below R's prompt", {
+  local_gptr_options(quiet = FALSE)
+  y = local_served_session("manual")
+  res = NULL
+  out = utils::capture.output({
+    res = mcp_dispatch_local(r_call("a = 2"), y$session)$result
+  })
+  expect_true(res$isError)
+  expect_identical(out[[1L]], "")
+  expect_match(out[[2L]], "An MCP client asked for r, which needs your approval", fixed = TRUE)
+})
+
 test_that("gptr_mcp_serve() refuses a port other than the running socket's", {
   skip_without_server()
   st = mcp_serve_start()
@@ -803,6 +994,53 @@ test_that("client snippets carry a 3,600 s tool timeout and print without the to
   expect_null(gptr_mcp_serve(stop = TRUE))
   expect_null(the$mcp_server)
   expect_false("mcp_serve" %in% job_list()$kind)
+})
+
+test_that("snippets keep the token out of format(), str(), knitr and Jupyter's rich output", {
+  skip_without_server()
+  local_gptr_options(mode = "manual")
+  h = gptr_mcp_serve(envir = new.env())
+  withr::defer(gptr_mcp_serve(stop = TRUE))
+  value = secret_value(h$token, h$url)
+  shows = function(x) any(grepl(value, unlist(x), fixed = TRUE))
+  # $config, each snippet and the codex environment, which is still the value to start Codex with
+  shown = c(list(config = h$config), h$config, list(env = h$config$codex$env))
+  for (n in names(shown)) {
+    expect_false(shows(format(shown[[n]])), label = n)
+    expect_false(shows(utils::capture.output(print(shown[[n]]))), label = n)
+    expect_false(shows(utils::capture.output(utils::str(shown[[n]]))), label = n)
+  }
+  expect_match(format(h$config$codex$env), "GPTR_MCP_TOKEN=[secret:GPTR_MCP_TOKEN]", fixed = TRUE)
+  expect_identical(c("current", h$config$codex$env), c("current", GPTR_MCP_TOKEN = value))
+  skip_if_not_installed("knitr")
+  e = new.env()
+  e$h = h
+  knitted = knitr::knit(text = c("```{r}", "h$config", "h$config$claude_code", "h$config$codex$env",
+                                 "```"), envir = e, quiet = TRUE)
+  expect_match(paste(knitted, collapse = "\n"), "[secret:GPTR_MCP_TOKEN]", fixed = TRUE)
+  expect_false(shows(knitted))
+  # IRkernel shows every mimetype repr gives (text/html, text/markdown, text/latex, ...)
+  skip_if_not_installed("repr")
+  for (n in names(shown)) {
+    for (mime in names(repr::mime2repr)) {
+      out = tryCatch(repr::mime2repr[[mime]](shown[[n]]), error = function(e) NULL)
+      expect_false(shows(out), label = paste(n, mime))
+    }
+  }
+})
+
+test_that("a server started where R has no idle prompt says when it answers", {
+  skip_without_server()
+  local_gptr_options(mode = "manual", quiet = FALSE)
+  withr::defer(gptr_mcp_serve(stop = TRUE))
+  idle = FALSE
+  local_mocked_bindings(gptr_is_interactive = function() idle)
+  expect_message(gptr_mcp_serve(envir = new.env()), "not between them or between Jupyter cells",
+                 class = "gptr_message_notice")
+  expect_no_message(gptr_mcp_serve(envir = new.env()))
+  gptr_mcp_serve(stop = TRUE)
+  idle = TRUE
+  expect_no_message(gptr_mcp_serve(envir = new.env()))
 })
 
 test_that("gptr_mcp_serve() validates its arguments and is refused from model code", {

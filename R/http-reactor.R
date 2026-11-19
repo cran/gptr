@@ -12,7 +12,7 @@
 # Re-entrancy (IC-57): the reactor counts its pump depth. A nested pump (a sub-agent, System 1
 # or MCP call made inside an `r` evaluation) runs FIFO tools only of the runs named in its
 # `allow_runs` (default: none whenever another pump is on the stack), and later::run_now(0)
-# runs only at depth 1.
+# runs only at depth 1. Served tools also hold tool_depth, including at R's idle prompt.
 
 #' The process reactor, created on first use
 #' @return the `gptr_reactor` environment
@@ -32,6 +32,7 @@ reactor_get = function() {
   r$fifo = list()
   r$runs = new.env(parent = emptyenv())
   r$depth = 0L
+  r$tool_depth = 0L
   r$limits = new.env(parent = emptyenv())
   class(r) = "gptr_reactor"
   assign("reactor", r, envir = the)
@@ -47,6 +48,14 @@ reactor_now = function() as.numeric(proc.time()[["elapsed"]])
 reactor_depth = function() {
   r = get0("reactor", envir = the, inherits = FALSE)
   if (is.null(r)) 0L else r$depth
+}
+
+#' Is a pump on the stack or a served tool executing? Then a pump runs only the FIFO tools of the
+#' runs it names (IC-57)
+#' @noRd
+reactor_nested = function() {
+  r = get0("reactor", envir = the, inherits = FALSE)
+  !is.null(r) && (r$depth > 0L || r$tool_depth > 0L)
 }
 
 #' The next id, `t<integer>` (IC-20)
@@ -106,10 +115,10 @@ reactor_timer = function(at, fn, run = NULL) {
 
 #' Register a task: `fn()` runs once per pump iteration until it returns FALSE
 #'
-#' `TRUE` or `NULL` means "call me again in the next iteration" (iterations then last at most
-#' 5 ms, never zero: see reactor_next_due()); a number means "call me again after that many
-#' seconds" (the `wait` of an `inprocess` generator, contract 8.1). A task that fails is
-#' removed (the error becomes a diagnostic).
+#' `TRUE` or `NULL` means "call me again in the next iteration" (repeating tasks cap the next
+#' I/O wait at 5 ms: see reactor_next_due()); a number means "call me again after that many
+#' seconds" (the `wait` of an `inprocess` generator, contract 8.1; 0: without waiting). A task
+#' that fails is removed (the error becomes a diagnostic).
 #' @return the task id
 #' @noRd
 reactor_task = function(fn, run = NULL) {
@@ -123,6 +132,15 @@ reactor_task = function(fn, run = NULL) {
   t$busy = FALSE
   assign(id, t, envir = r$tasks)
   id
+}
+
+#' Call the task `id` (when registered) in the next pump iteration, before the seconds it asked
+#' to wait have passed
+#' @noRd
+reactor_task_due = function(id) {
+  t = if (rlang::is_string(id)) reactor_get()$tasks[[id]]
+  if (!is.null(t)) t$next_at = -Inf
+  invisible(NULL)
 }
 
 #' Queue one R-evaluating tool of a run in the FIFO
@@ -175,9 +193,9 @@ later_run_now = function() {
 #' @param until zero-argument function; the pump returns `TRUE` as soon as it returns TRUE.
 #' @param slice_ms upper bound of one wait, in milliseconds.
 #' @param allow_runs run ids whose FIFO tools may run in this pump; `NULL` means all. When not
-#'   given it is `NULL` only when no pump is on the stack, else `character()`: every tool runs
-#'   inside a pump, so a nested pump started while any tool executes (`run_current()` of 04)
-#'   or from any other reactor callback runs no FIFO tool unless it names the runs (IC-57).
+#'   given it is `NULL` only outside pumps and served tools, else `character()`: a nested pump
+#'   started while a tool executes or from any other reactor callback runs no FIFO tool unless
+#'   it names the runs (IC-57), including a served tool entered at R's idle prompt.
 #' @param timeout seconds; the pump returns `FALSE` when they have passed.
 #' @return invisible(lgl(1))
 #' @noRd
@@ -188,7 +206,7 @@ reactor_pump = function(until = function() FALSE, slice_ms = 100L, allow_runs = 
   check_number(timeout, "timeout", min = 0)
   r = reactor_get()
   if (missing(allow_runs)) {
-    allow_runs = if (r$depth == 0L) NULL else character()
+    allow_runs = if (reactor_nested()) character() else NULL
   } else {
     check_strings(allow_runs, "allow_runs", null = TRUE)
   }
@@ -210,7 +228,7 @@ reactor_step = function(r, allow_runs, slice_ms, t_end) {
   reactor_io(r, allow_runs, slice_ms, t_end)
   reactor_fire_timers(r)
   reactor_run_tasks(r)
-  if (r$depth == 1L) later_run_now()
+  if (r$depth == 1L && r$tool_depth == 0L) later_run_now()
   reactor_run_fifo(r, allow_runs)
   invisible(NULL)
 }
@@ -274,9 +292,10 @@ reactor_wait_ms = function(r, allow_runs, slice_ms, t_end) {
 #'
 #' A task that asked to run again in the next iteration (it returned TRUE or NULL) counts as due
 #' 5 ms from now, not now: tasks run once per iteration, but they never shorten the wait to
-#' zero. P06's `run_drive()` and P05's abort watcher return TRUE for the whole of a request, so
-#' a zero wait would make every peter() call spin a CPU core while it waits for the model. A task
-#' whose call is still running (a pump nested inside it) is not due at all.
+#' zero. P06's `run_drive()` and P05's abort watcher return TRUE while they wait for the model,
+#' so a zero wait would make every peter() call spin a CPU core. A task that returned a number is
+#' due then: `run_drive()` returns 0 after a step that advanced the loop (D-361). A task whose
+#' call is still running (a pump nested inside it) is not due at all.
 #' @noRd
 reactor_next_due = function(r) {
   at = Inf
@@ -284,7 +303,7 @@ reactor_next_due = function(r) {
   tick = reactor_now() + 0.005
   for (id in ls(r$tasks, sorted = FALSE)) {
     t = r$tasks[[id]]
-    if (!isTRUE(t$busy)) at = min(at, max(t$next_at, tick))
+    if (!isTRUE(t$busy)) at = min(at, if (t$next_at == -Inf) tick else t$next_at)
   }
   at
 }

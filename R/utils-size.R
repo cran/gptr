@@ -13,14 +13,18 @@
 #' (global, base, empty, namespaces, packages), `home` and the frames of running calls with their
 #' enclosures, and an S7 class copy's environments. With `shared` (a checkpoint image against the
 #' current value) the parts and strings `shared` reaches count 0. Long lists and environments are
-#' sampled (env_size_items()); past 100 levels or ten budgets a part counts object.size().
+#' sampled (env_size_items()); past 100 levels or ten budgets a part counts object.size(). Past
+#' env_size_strings_max strings a walk samples each character vector's strings: the size is then
+#' an estimate, at or above the truth in expectation, with attribute `about` (TRUE). The walk
+#' leaves `st$volatile` TRUE when it met a non-top environment, a closure or an unexpanded compact
+#' sequence (env_size_of()).
 #' @noRd
-env_snap_size = function(x, home = NULL, shared = NULL) {
-  st = new.env(parent = emptyenv())
+env_snap_size = function(x, home = NULL, shared = NULL, st = new.env(parent = emptyenv())) {
   st$seen = new.env(hash = TRUE, parent = emptyenv())
   st$s7 = new.env(hash = TRUE, parent = emptyenv())
   st$cls = FALSE
   st$depth = 0L
+  st$about = FALSE
   i = sys.nframe()
   e = home
   while (i >= 0L) {  # one frame at a time: a list of frames would keep them referenced
@@ -35,13 +39,110 @@ env_snap_size = function(x, home = NULL, shared = NULL) {
   if (!is.null(shared)) {
     env_size_reset(st, TRUE)
     env_size_walk(shared, st)
-    keep = env_size_strings(st, seq_len(st$nstr))
+    keep = unlist(mget(as.character(seq_len(st$nstr)), envir = st$strs), use.names = FALSE)
   }
   env_size_reset(st, FALSE)
-  b = env_size_walk(x, st)
-  u = env_size_strings(st, seq_len(st$nstr))
-  b + env_size_chars(u[!u %in% keep])
+  b = env_size_walk(x, st) + env_size_chars(st, seq_len(st$nstr), keep)
+  if (st$about) attr(b, "about") = TRUE
+  b
 }
+
+#' A new size store (D-357): two generations of entries by object address, each the class, shape
+#' and fingerprint the size was taken at, the bytes, `about`, `volatile`, the address of the home
+#' it was taken in and the store's `epoch` then; text and numbers only, never a reference (R4)
+#' @noRd
+env_size_store = function() {
+  the$size_cur = new.env(hash = TRUE, parent = emptyenv())
+  the$size_old = new.env(hash = TRUE, parent = emptyenv())
+  the$size_epoch = 0
+}
+
+on_load(env_size_store())
+
+#' End of a sized snapshot, or a read outside one that finds 5,000 current entries: entries
+#' neither read nor written since the age before are dropped
+#' @noRd
+env_size_age = function() {
+  the$size_old = the$size_cur
+  the$size_cur = new.env(hash = TRUE, parent = emptyenv())
+}
+
+#' A new epoch: code may have edited objects in place, so every stored size serves only
+#' snapshots until walked again (env_size_of()). Started by env_size_forget(), by the person's
+#' top-level expressions (user_log_push(), env-history.R), by a console `!code`
+#' (repl_passthrough(), console-repl.R) and by a request's start in Jupyter or knitr (run_start()).
+#' @noRd
+env_size_epoch = function() {
+  the$size_epoch = the$size_epoch + 1
+}
+
+#' Bytes of x (env_snap_size()) walked once per version (D-357): the stored size while the
+#' address, class, shape and fingerprint (`facts`, env_snap_leaf(), env-snapshot.R, a higher layer,
+#' so found at call time) hold, else a walk that replaces it. A volatile size (env_snap_size()'s
+#' `st$volatile`: contents the facts cannot see) or one taken before an epoch (env_size_epoch())
+#' serves only a snapshot (`fresh = FALSE`) of the home it was taken in; the gate, dot facts and
+#' descriptions pass `fresh = TRUE` and walk it again.
+#' @noRd
+env_size_of = function(x, home, facts = ns_fun("env_snap_leaf")(x), fresh = FALSE) {
+  if (fresh && length(the$size_cur) > 5000L) env_size_age()  # a session that takes no snapshot
+  at = if (is.environment(home)) rlang::obj_address(home) else NA_character_
+  key = facts$address
+  e = the$size_cur[[key]] %||% the$size_old[[key]]
+  hit = !is.null(e) && identical(e$class, facts$class) && identical(e$shape, facts$shape) &&
+    identical(e$fp, facts$fp) &&
+    ((!e$volatile && e$epoch == the$size_epoch) || (!fresh && identical(e$home, at)))
+  if (!hit) {
+    st = new.env(parent = emptyenv())
+    b = env_snap_size(x, home, st = st)
+    e = list(class = facts$class, shape = facts$shape, fp = facts$fp, bytes = as.numeric(b),
+             about = st$about, volatile = st$volatile, home = at, epoch = the$size_epoch)
+  }
+  assign(key, e, envir = the$size_cur)
+  if (e$about) structure(e$bytes, about = TRUE) else e$bytes
+}
+
+#' After a tool ran, forget the sizes it may have changed in place (D-357; on.exit() of
+#' tool_execute_frame(), nested_execute() and mcp_serve_r(), so also on an error, an interrupt or
+#' a time limit). For `r` code (ckpt_predict(), ckpt-objects.R, a higher layer, so found at call
+#' time) the sizes of the values bound to its `modify` and `super` names, from `envir` up to the
+#' first top-level environment, are dropped. After an `unknown` target or a by-reference call
+#' (`inplace`), or a tool other than `r` that is not read-only and not a file or process tool
+#' (which run no code in this R process), a new epoch starts (env_size_epoch()).
+#' @noRd
+env_size_forget = function(call, envir) {
+  if (!identical(call$name, "r")) {
+    edits = !isTRUE(call$tool$annotations$read_only) && !any(call$name %in% env_size_outside)
+  } else {
+    tg = ns_fun("ckpt_predict")(call$input$code)
+    edits = length(tg$unknown) || length(tg$inplace)
+    for (nm in unique(c(tg$modify, tg$super))) {
+      e = envir
+      while (is.environment(e)) {
+        if (exists(nm, envir = e, inherits = FALSE) && !bindingIsActive(nm, e) &&
+              !rlang::env_binding_are_lazy(e, nm) &&
+              !identical(.subset2(e, nm), quote(expr = ))) {
+          key = rlang::obj_address(.subset2(e, nm))
+          for (g in list(the$size_cur, the$size_old)) {
+            if (exists(key, envir = g, inherits = FALSE)) rm(list = key, envir = g)
+          }
+        }
+        e = if (env_size_top(e)) NULL else parent.env(e)
+      }
+    }
+  }
+  if (edits) env_size_epoch()
+  invisible()
+}
+
+#' Tools that are not read-only but run no code in this R process: files and child processes
+#' @noRd
+env_size_outside = c("write", "edit", "sh", "bg", "script", "jobs")
+
+#' Strings a walk reads before it samples (D-356): at 8 bytes a pointer a sampled object holds at
+#' least 1e8 bytes, the default gptr.protect_size and undo.capture_max, so at the defaults no
+#' gate or capture decision rests on an estimate
+#' @noRd
+env_size_strings_max = 1.25e7
 
 #' Parts a long list or environment walks before it is sampled (about 0.07 s)
 #' @noRd
@@ -51,21 +152,17 @@ env_size_budget = 10000
 #' @noRd
 env_size_small = c(0, 1, 2, 4, 4, 6, 6, 8, 8, rep(16, 8))
 
-#' A fresh part count and string store; `mark`: a cut list or environment marks its other items
-#' seen (the walk of `shared`)
+#' A fresh part count, string store, string weights, count of strings read and volatile bit;
+#' `mark`: a cut list or environment marks its other items seen (the walk of `shared`)
 #' @noRd
 env_size_reset = function(st, mark) {
+  st$volatile = FALSE
   st$parts = 0
   st$mark = mark
   st$strs = new.env(hash = TRUE, parent = emptyenv())
   st$nstr = 0L
-}
-
-#' The distinct strings of store entries `idx` (NA left out)
-#' @noRd
-env_size_strings = function(st, idx) {
-  u = unique(unlist(mget(as.character(idx), envir = st$strs), use.names = FALSE))
-  u[!is.na(u)]
+  st$w = numeric()
+  st$read = 0
 }
 
 #' R's allocation for n elements of `per` bytes: a 48-byte header and the small-vector classes
@@ -76,9 +173,33 @@ env_size_vec = function(n, per) {
   48 + 8 * (w * (w > 16) + env_size_small[w * (w <= 16) + 1])
 }
 
-#' Bytes of the strings (CHARSXPs) u
+#' Bytes of the strings (CHARSXPs) of store entries `idx` not in `keep`, NA left out: each
+#' distinct string of a fully read vector once, then each sampled string not met before at its
+#' vector's weight (its length over its sample's)
 #' @noRd
-env_size_chars = function(u) sum(env_size_vec(nchar(u, type = "bytes") + 1, 1))
+env_size_chars = function(st, idx, keep = character()) {
+  l = mget(as.character(idx), envir = st$strs)
+  w = st$w[idx]
+  ex = w == 1
+  u = unique(unlist(l[ex], use.names = FALSE))
+  u = u[!is.na(u) & !u %in% keep]
+  b = env_size_strbytes(u)
+  if (all(ex)) return(b)
+  s = unlist(l[!ex], use.names = FALSE)
+  ok = !duplicated(s) & !is.na(s) & !s %in% u & !s %in% keep
+  b + env_size_strbytes(s[ok], rep(w[!ex], lengths(l[!ex]))[ok])
+}
+
+#' Bytes of strings u, each counted `w` times (1 when NULL), summed by distinct byte length so no
+#' table is as long as the longest string
+#' @noRd
+env_size_strbytes = function(u, w = NULL) {
+  n = nchar(u, type = "bytes")
+  k = unique(n)
+  g = match(n, k)
+  cnt = if (is.null(w)) tabulate(g, length(k)) else as.vector(rowsum(w, g, reorder = FALSE))
+  sum(env_size_vec(k + 1, 1) * cnt)
+}
 
 #' Is e shared by every object (global, base, empty, a namespace or a package environment)?
 #' @noRd
@@ -112,6 +233,7 @@ env_compact_seq = function(x) {
 env_size_walk = function(x, st) {
   t = typeof(x)
   if (t == "NULL" || t == "symbol" || t == "builtin" || t == "special") return(0)
+  if (t == "closure" || (t == "environment" && !env_size_top(x))) st$volatile = TRUE
   a = rlang::obj_address(x)
   seen = st$seen
   if (!is.null(seen[[a]])) return(0)
@@ -126,14 +248,22 @@ env_size_walk = function(x, st) {
   b = switch(t,
     environment = env_size_env(x, st),
     logical = , integer = , double = , complex = , raw = if (env_compact_seq(x)) {
+      st$volatile = TRUE  # a read may expand it in place
       length(serialize_leaf(x))
     } else {
       env_size_code(x, an)
     },
-    character = {  # the pointers; the distinct strings go to the store, counted once at the end
+    character = {  # the pointers; the store gets the distinct strings, sampled past the budget
+      n = length(x)
+      m = min(n, max(env_size_strings_max - st$read, 1000))
+      st$read = st$read + m
+      st$about = st$about || m < n
       st$nstr = st$nstr + 1L
-      assign(as.character(st$nstr), unique.default(x), envir = st$strs)
-      env_size_vec(length(x), 8)
+      st$w[st$nstr] = if (m < n) n / m else 1
+      assign(as.character(st$nstr),
+             unique.default(if (m < n) .subset(x, round(seq(1, n, length.out = m))) else x),
+             envir = st$strs)
+      env_size_vec(n, 8)
     },
     list = , expression = {
       n = env_size_len(x)
@@ -206,7 +336,7 @@ env_size_items = function(x, keys, st) {
     j = j + 1L
   }
   idx = s1 + seq_len(st$nstr - s1)
-  b + (n - i + 1L) * (nb + env_size_chars(env_size_strings(st, idx[!idx %in% cut]))) / k
+  b + (n - i + 1L) * (nb + env_size_chars(st, idx[!idx %in% cut])) / k
 }
 
 #' Bytes of an environment: itself, a cell per binding, the bindings' values (not promises or

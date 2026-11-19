@@ -7,8 +7,8 @@ source(testthat::test_path("fixtures", "cli", "local-fake-cli.R"), local = TRUE)
 codex_relay_args = function(dir, seconds = "3600") {
   relay = system.file("gptr", "mcp_relay.R", package = "gptr")
   c("-c", paste0("mcp_servers.gptr.command=\"", rscript_path(), "\""),
-    "-c", paste0("mcp_servers.gptr.args=[\"--vanilla\",\"", relay, "\",\"", dir, "\",\"",
-                 seconds, "\"]"),
+    "-c", paste0("mcp_servers.gptr.args=[\"--vanilla\",\"--default-packages=base\",\"", relay,
+                 "\",\"", dir, "\",\"", seconds, "\"]"),
     "-c", "mcp_servers.gptr.default_tools_approval_mode=\"approve\"",
     "-c", "mcp_servers.gptr.required=true",
     "-c", "mcp_servers.gptr.startup_timeout_sec=60",
@@ -33,7 +33,7 @@ test_that("the codex argv starts gptr's stdio relay; the resume form uses -c san
   # paths are TOML basic strings; the relay waits no longer than the turn's wall clock
   local_gptr_options(cli_turn_timeout = 90)
   args = pcli_codex_args("gpt-6-sol", "/w", "read-only", "C:\\Temp\\a\"b")
-  expect_true(paste0("mcp_servers.gptr.args=[\"--vanilla\",\"",
+  expect_true(paste0("mcp_servers.gptr.args=[\"--vanilla\",\"--default-packages=base\",\"",
                      system.file("gptr", "mcp_relay.R", package = "gptr"),
                      "\",\"C:\\\\Temp\\\\a\\\"b\",\"90\"]") %in% args)
 })
@@ -80,6 +80,7 @@ test_that("build() starts one exec per turn with a fresh private relay mailbox",
              messages = list(msg_user("Summarise x")),
              params = list(cli_mode = "edits", cli_budget = list(turns = 4)))
   spec = pcli_codex_build(stub_model("codex"), ctx, opts)
+  expect_identical(opts$state$pcli_model_arg, "gpt-6-sol")
   dir = opts$state$codex_relay
   withr::defer(unlink(dir, recursive = TRUE))
   expect_true(dir.exists(dir))
@@ -103,6 +104,17 @@ test_that("build() starts one exec per turn with a fresh private relay mailbox",
   expect_identical(spec2$start$args[i + 0:2], c("exec", "resume", "0199a213-thread"))
   expect_identical(as.character(spec2$send[[1]]), "Summarise x")
   pcli_untrack("s0123456789")
+})
+
+test_that("build() records a request's model argument with its id, before it can fail", {
+  opts = stub_opts()
+  opts$state$pcli_model_arg = "gpt-6-sol"
+  local_mocked_bindings(pcli_track = function(...) invisible(NULL),
+    pcli_find = function(cli) gptr_abort("no codex here", "cli_missing"))
+  expect_error(pcli_codex_build(stub_model("codex", "gpt-6-luna"), list(request_id = "q2"), opts),
+               class = "gptr_error_cli_missing")
+  expect_identical(opts$state$pcli_request_id, "q2")
+  expect_identical(opts$state$pcli_model_arg, "gpt-6-luna")
 })
 
 # Write one request into a relay mailbox as the relay does, pump until the session answers;
@@ -166,7 +178,8 @@ test_that("the relay script passes lines through its mailbox and exits when it s
   skip_on_cran()
   relay = system.file("gptr", "mcp_relay.R", package = "gptr", mustWork = TRUE)
   start = function(dir, seconds = 60, env = parent.frame()) {
-    p = processx::process$new(rscript_path(), c("--vanilla", relay, dir, seconds),
+    p = processx::process$new(rscript_path(),
+                              c("--vanilla", "--default-packages=base", relay, dir, seconds),
                               stdin = "|", stdout = "|", stderr = "|", encoding = "UTF-8")
     withr::defer(p$kill(), envir = env)
     p
@@ -266,6 +279,21 @@ test_that("a Codex shell step shows its command without the shell's -lc wrapper"
                           "{\"command\":\"/bin/zsh -lc \\\"python - <<'PY'\\nprint(1)\\nPY\\\"\"}"))
   expect_identical(shell("i5", "/bin/zsh -lc 'set -e\nmake check'"),
                    "  \u258e codex_shell  {\"command\":\"set -e\\nmake check\"}")
+})
+
+test_that("a Codex web search row shows the query Codex reports when the search completes", {
+  skip_on_cran()
+  opts = stub_opts()
+  n = local_normaliser(pcli_codex_parse, stub_model("codex"), opts)
+  item = list(id = "ws_1", type = "web_search", query = "", action = list(type = "other"))
+  push_obj(n, list(type = "item.started", item = item))
+  item$query = "R lm weights"
+  item$action = list(type = "search", query = "R lm weights")
+  push_obj(n, list(type = "item.completed", item = item))
+  tools = Filter(function(e) startsWith(e$type, "tool_execution"), opts$log$events)
+  expect_identical(vapply(tools, function(e) e$type, ""),
+                   c("tool_execution_start", "tool_execution_end"))
+  expect_identical(tools[[1L]]$input$query, "R lm weights")
 })
 
 test_that("Codex reports other servers' MCP calls, not gptr's own; reasoning is thinking", {
@@ -577,6 +605,21 @@ test_that("malformed Codex events are ignored or read as unknown, never an R err
   expect_false(push_obj(n2, list(type = "error", error = list(message = "flaky"))))
   expect_true(push_obj(n2, list(type = "turn.failed", error = list(message = 5L))))
   expect_match(n2$message()$error_message, "Codex reported an error: flaky", fixed = TRUE)
+})
+
+test_that("a provider error body Codex relays shows the service's message", {
+  skip_on_cran()
+  why = paste0("The 'gpt-6.1-sol' model is not supported when using Codex with a ChatGPT ",
+               "account.")
+  body = json_encode(list(type = "error", status = 400L, error = list(
+    type = "invalid_request_error", message = why, code = "model_not_found")))
+  for (events in list(list(list(type = "turn.failed", error = list(message = body))),
+                      list(list(type = "error", message = body), list(type = "turn.failed")))) {
+    opts = stub_opts()
+    n = local_normaliser(pcli_codex_parse, stub_model("codex"), opts)
+    for (ev in events) push_obj(n, ev)
+    expect_identical(n$message()$error_message, paste("Codex reported an error:", why))
+  }
 })
 
 test_that("the Windows sandbox probe caches answers and timeouts, never a run that did not start", {
@@ -938,7 +981,7 @@ test_that("an exec that ends in an internal error has its control files checked,
 codex_argv_relay = function(argv) {
   args = sub("^mcp_servers[.]gptr[.]args=", "", grep("^mcp_servers[.]gptr[.]args=", argv,
                                                      value = TRUE))
-  json_decode(args)[[3L]]
+  json_decode(args)[[4L]]
 }
 
 test_that("a codex turn: exact argv, a 200 KB prompt on stdin intact, no token in env", {
@@ -1022,6 +1065,22 @@ test_that("after a rewind the next turn starts a fresh Codex thread with the rem
   expect_equal(s$messages[[length(s$messages)]]$usage$cache_read, 24448)
 })
 
+test_that("a Codex turn's files are scanned only after a step that can write files (D-353)", {
+  skip_on_cran()
+  root = local_project()
+  expect_true(dir.create(file.path(root, "bulk")))
+  expect_true(all(file.create(file.path(root, "bulk", sprintf("f%04d.R", seq_len(2100L))))))
+  local_gptr_options(checkpoint_scan_timeout = 20, quiet = TRUE)
+  # text: an answer alone; call1: a codex_shell step, then the answer, which can write files
+  # only in auto and yolo: below them Codex's sandbox is read-only
+  for (case in c("text", "call1")) for (mode in c("manual", "auto")) local({
+    f = local_fake_cli("codex", case)
+    s = peter("First", model = f$model, envir = new.env(), mode = mode)
+    expect_identical("file coverage" %in% gptr_rewind(s, 0, preview = TRUE)$item,
+                     case == "call1" && mode == "auto", info = paste(case, mode))
+  })
+})
+
 test_that("without httpuv, later and openssl a fake codex evaluates R in the live session", {
   skip_on_cran()
   local_gptr_options(quiet = FALSE)
@@ -1043,12 +1102,15 @@ test_that("without httpuv, later and openssl a fake codex evaluates R in the liv
   expect_match(s$text, "55", fixed = TRUE)
   expect_false(any(grepl("files only", seen$text, fixed = TRUE)))
   expect_false("GPTR_MCP_TOKEN" %in% fake_env_names(f)[[1L]])
+  # the relay that answered initialize, tools/list and the call started with base alone (D-362)
+  argv = fake_argv(f)[[1L]]
+  dir = codex_argv_relay(argv)
+  expect_true(all(codex_relay_args(dir) %in% argv))
   # Codex is served the session's frozen tools, the array an API provider gets (IC-79); the
   # relay ends with Codex's stdin and the session removes the mailbox after the turn
   mcp = fake_log(f, "mcp")[[1L]]
   expect_identical(as.character(unlist(mcp$tools)), session_data(s)$frozen$tool_names)
   expect_identical(mcp$status, 0L)
-  dir = codex_argv_relay(fake_argv(f)[[1L]])
   expect_true(reactor_pump(until = function() !dir.exists(dir), timeout = 5))
   # the relayed call is checkpointed, so a rewind removes what it made (#24)
   expect_identical(gptr_checkpoints(s)$objects, "1/1")
@@ -1482,8 +1544,8 @@ test_that("a confined exec is ephemeral, read-only, without Codex's own tools, a
   expect_identical(utils::tail(coach, 3L), c("--output-schema", "/r/schema.json", "-"))
   hook = codex_hook_command(coach, "PreToolUse")
   expect_identical(codex_hook_command(coach, "SessionStart"), hook)
-  expect_match(hook, "codex_hook.R", fixed = TRUE)
-  expect_match(hook, "'coach' '/r/hook.log'", fixed = TRUE)
+  expect_match(hook,
+               "'--vanilla' '--default-packages=base' '[^']*codex_hook.R' 'coach' '/r/hook.log'")
   expect_true(any(grepl("timeout=30}]}]$", coach)))
   run = pcli_codex_args("gpt-5.5", "/w", "workspace-write", "/r", role = "run")
   relay = codex_relay_args("/r")
@@ -1600,8 +1662,8 @@ run_codex_hook = function(input, mode = "run", log = tempfile("hook-", fileext =
   inp = tempfile("hook-in-")
   writeBin(charToRaw(input), inp)
   hook = system.file("gptr", "codex_hook.R", package = "gptr", mustWork = TRUE)
-  res = processx::run(rscript_path(), c("--vanilla", hook, mode, log, lib), stdin = inp,
-                      error_on_status = FALSE)
+  res = processx::run(rscript_path(), c("--vanilla", "--default-packages=base", hook, mode, log,
+                                        lib), stdin = inp, error_on_status = FALSE)
   rows = if (file.exists(log)) lapply(readLines(log, warn = FALSE), json_decode) else list()
   out = if (nzchar(trimws(res$stdout))) json_decode(res$stdout)$hookSpecificOutput
   list(status = res$status, stdout = res$stdout, rows = rows, decision = out)
@@ -1697,7 +1759,8 @@ test_that("on Windows the hook command holds no quote: short paths, or a refusal
                         pcli_cmd_paths = function(paths) if (length(paths) == 4L) short)
   hook = codex_hook_command(pcli_codex_hooks("coach", "C:/Users/Jane Doe/T/gptr-codex-1"),
                             "PreToolUse")
-  expect_identical(hook, paste(short[[1L]], "--vanilla", short[[2L]], "coach",
+  expect_identical(hook, paste(short[[1L]], "--vanilla", "--default-packages=base", short[[2L]],
+                               "coach",
                                file.path(short[[3L]], "hook.log"), short[[4L]]))
   local_mocked_bindings(pcli_cmd_paths = function(paths) NULL)
   expect_error(pcli_codex_hooks("run", "C:/Users/Jane Doe/T/gptr-codex-1"),

@@ -79,6 +79,10 @@ settings_core = function() {
     rec("compactor", "checkpoint", "chr", "Compactor used at the threshold."),
     rec("compact_at", 200000, "num_or_null", "Compaction soft cap in tokens."),
     rec("checkpoint", "on", "choice", "Checkpoints for undo.", choices = c("on", "files", "off")),
+    rec("undo", list(capture_max = 1e8, memory = 1e9, disk = 2e9, turns = 20L), "object",
+        "Undo limits for objects: bytes kept by reference, in memory and on disk; turns kept.",
+        fields = list(capture_max = "num_or_null", memory = "num_or_null", disk = "num_or_null",
+                      turns = "int")),
     rec("doc", list(outputs = TRUE, output_lines = 12L), "object", "Recorded output lines.",
         fields = list(outputs = "flag", output_lines = "int")),
     rec("cache_commit", list(s1 = TRUE, s2 = FALSE), "object", "Which caches are committed."),
@@ -948,12 +952,17 @@ settings_layered = function(key, path = character()) {
                 source = "user_project")
     }
   }
+  # the whole object also takes the dotted entry of each field of its default
+  paths = if (length(path)) list(path) else if (settings_is_object(spec$default)) {
+    as.list(names(spec$default))
+  }
   opt = getOption(paste0("gptr.", key))
   if (!is.null(opt)) st = settings_apply(st, key, opt, "option", human = FALSE)
-  st = settings_dotted(st, key, path, "option")
+  for (p in paths) st = settings_dotted(st, key, p, "option")
   ses = settings_lookup(the$settings_session %||% list(), key)
   if (ses$found) st = settings_apply(st, key, ses$value, "session", human = TRUE)
-  done(settings_dotted(st, key, path, "session"))
+  for (p in paths) st = settings_dotted(st, key, p, "session")
+  done(st)
 }
 
 #' A key and the layer it came from; a dotted key resolves inside a protected top-level object, or
@@ -1006,7 +1015,7 @@ settings_effective = function() {
 }
 
 #' One-line rendering of a setting value, redacted (a provider header may hold a secret) and cut
-#' at 60 characters
+#' at 60 characters; a flat object reads `name=value, ...`
 #' @noRd
 settings_format_value = function(v) {
   txt = if (is.null(v)) {
@@ -1015,6 +1024,11 @@ settings_format_value = function(v) {
     v
   } else if (is.atomic(v) && length(v) == 1L) {
     format(v, scientific = FALSE, trim = TRUE)
+  } else if (settings_is_object(v) && length(v) &&
+             all(vapply(v, function(e) is.null(e) || (is.atomic(e) && length(e) == 1L), NA))) {
+    # a flat object as name=value pairs, numbers in at most 4 digits
+    vals = vapply(v, function(e) if (is.null(e)) "null" else format(e, digits = 4L), "")
+    paste0(names(v), "=", vals, collapse = ", ")
   } else {
     tryCatch(json_encode(v), error = function(e) paste0("<", class(v)[1L], ">"))
   }
@@ -1093,7 +1107,9 @@ replay_provider_id = function(model) {
 
 #' In replay `mode` (a call's `replay =` overrides the process mode, contract 3.1), refuses a
 #' request to a provider whose record is not `offline = TRUE` (a local server is not); never
-#' contacts a provider (07 sections 2.1 and 4)
+#' contacts a provider (07 sections 2.1 and 4). Outside a `.gptr/` workspace the answer caches
+#' live in this process only, so the refusal says so and how to keep them, as
+#' doc_replay_no_answer() does
 #' @noRd
 replay_guard = function(model, what = "model call", mode = replay_mode()) {
   check_string(what, "what")
@@ -1103,6 +1119,10 @@ replay_guard = function(model, what = "model call", mode = replay_mode()) {
   if (isTRUE(rec[["offline"]])) return(invisible(TRUE))
   gptr_abort(c(paste0("Replay mode: gptr may not make a ", what, " to ", pid,
                       " because nothing is recorded for it."),
+               if (is.null(workspace_dir())) {
+                 paste0("Outside a .gptr/ workspace, recorded answers last only for the R ",
+                        "session that made them; gptr_init(\".\") keeps them for later sessions.")
+               },
                "Unset GPTR_REPLAY or pass replay = \"auto\" to call the model."),
              "not_recorded", document = NA_character_, prompt = NA_character_)
 }
@@ -1172,12 +1192,16 @@ egress_can_ask = function(safety = egress_safety()) {
 }
 
 #' The question shown before the first automatic context or System 1 input goes to a provider
-#' (gptr_confirm() appends the ` [y/N] ` hint itself); it names the effective endpoint when there
-#' is one, and the model `asker` of a sub-agent that model code starts
+#' (gptr_confirm() adds how to answer); it names the effective endpoint when there is one, and the
+#' model `asker` of a sub-agent that model code starts. `context = "listing"`, a model listing, says
+#' that no prompt is sent and that the answer also covers prompts.
 #' @noRd
 egress_question = function(id, origin = NULL, asker = NULL, context = NULL) {
   to = if (is.null(origin)) id else paste0(id, " (", origin, ")")
-  lead = if (is.null(asker)) {
+  lead = if (identical(context, "listing")) {
+    paste0("Listing models asks ", to, " for its model list; no prompt is sent. Allowing it ",
+           "also lets gptr send your prompts to ", id)
+  } else if (is.null(asker)) {
     paste0("gptr sends your prompts to ", to)
   } else {
     paste0("The agent's code starts a sub-agent on ", asker, ", which sends its prompt to ", to)
@@ -1216,8 +1240,9 @@ egress_record = function(id) {
 #' `invisible(TRUE)` when automatic context may go to `provider_id` (acknowledged, offline or a
 #' local endpoint), judged on `provider`, the record the request uses (IC-29, IC-74; D-099,
 #' D-114); else asks once when `safety` allows (IC-53) and records the answer, or
-#' gptr_error_egress (13 C-34). Inside a run the question names `asker`, the model of the session
-#' that model code starts.
+#' gptr_error_egress (13 C-34): after a no, `declined` and a short `Not sent:` message saying how to
+#' go on (D-307), else how to acknowledge it in code. Inside a run the question names `asker`, the
+#' model of the session that model code starts.
 #' @noRd
 egress_check = function(provider_id, provider = provider_get(provider_id),
                         safety = egress_safety(), asker = NULL, context = NULL) {
@@ -1236,14 +1261,19 @@ egress_check = function(provider_id, provider = provider_get(provider_id),
   how = paste0("gptr_config(egress = utils::modifyList(gptr_config()$egress, list(`", pid,
                "` = \"ack\")), .scope = \"user\")")
   if (is.null(run_current())) asker = NULL
-  if (egress_can_ask(safety) &&
-      isTRUE(gptr_confirm(egress_question(pid, st$origin, asker, context)))) {
+  asked = egress_can_ask(safety)
+  if (asked && isTRUE(gptr_confirm(egress_question(pid, st$origin, asker, context)))) {
     path = egress_record(pid)
     gptr_inform(paste0("Recorded that automatic context may go to ", pid, " (", path, ")."),
                 "egress_ack")
     return(invisible(TRUE))
   }
   where = if (is.null(st$origin)) "" else paste0(" at ", st$origin)
+  if (asked) {
+    gptr_abort(c(paste0("Not sent: sending session context to ", pid, where, " was declined."),
+                 "Answer y when asked again to allow it, or choose another model."),
+               "egress", provider = pid, how_to_ack = how, declined = TRUE)
+  }
   gptr_abort(c(paste0("gptr has not been told that it may send session context to ", pid, where,
                       "."),
                st$why,
@@ -1396,8 +1426,9 @@ settings_model_warn = function(patch, scope) {
 #' removes a key from the scope. `egress` (the providers you allow automatic context to go to) is
 #' accepted only at user scope. `mode = yolo` and turning off local-only Ollama inference
 #' (`providers = list(ollama = list(local_only = FALSE))`) are accepted only at user or session
-#' scope; a project can only keep local-only inference on. Called from model code during a run, it
-#' is refused.
+#' scope; a project can only keep local-only inference on. A change called from model code
+#' during a run needs an allowing permission decision (a person's, in every mode but `yolo`; see
+#' [gptr_security]); otherwise it signals `gptr_error_permission`.
 #'
 #' The `"session"` scope means this R process, not one conversation. User settings live at
 #' `tools::R_user_dir("gptr", "config")/settings.json`; project settings live in `.gptr/`.
@@ -1408,11 +1439,12 @@ settings_model_warn = function(patch, scope) {
 #' root, not from R's working directory.
 #'
 #' @section Choosing controls:
-#' Use settings for defaults such as `model`, `mode`, `context`, `budget`, `record`, `replay`
-#' and registered extension selections. Use [gptr_options] for transport timeouts, output caps,
-#' undo retention and concurrency. Arguments to [peter()] choose values for one call, within
-#' inherited safety restrictions. `vignette("configuration", package = "gptr")` groups all
-#' core settings and options and explains trust and scope.
+#' Use settings for defaults such as `model`, `mode`, `context`, `budget`, `record`, `replay`, the
+#' `undo` limits ([gptr_rewind()]) and registered extension selections. Use [gptr_options] for
+#' transport timeouts, output caps, file checkpoint retention and concurrency. Arguments to
+#' [peter()] choose values for one call, within inherited safety restrictions.
+#' `vignette("configuration", package = "gptr")` groups all core settings and options and explains
+#' trust and scope.
 #'
 #' @param ... Named settings, e.g. `mode = manual`, `model = sonnet`, `budget = list(cost = 2)`.
 #' @param .scope `NULL` (the project when a `.gptr/` workspace exists, else this session), or
@@ -1559,7 +1591,6 @@ init_rbuildignore = function(dir) {
   lines = if (file.exists(rb)) readLines(rb, warn = FALSE, encoding = "UTF-8") else character()
   line = "^\\.gptr$"
   if (line %in% trimws(lines)) return(invisible(FALSE))
-  # gptr_confirm() appends the " [y/N] " hint
   ask = paste0("Add ", line, " to .Rbuildignore?")
   if (gptr_can_prompt() && isTRUE(gptr_confirm(ask))) {
     write_atomic(rb, c(lines, line))
@@ -1575,7 +1606,7 @@ init_rbuildignore = function(dir) {
 #' Creates `.gptr/` with `settings.json`, `skills/`, `agents/`, `prompts/`, and (by default) the
 #' project-instructions file `vignette.Rmd` and `.gitignore`. Existing files are never
 #' overwritten, so calling it again is safe. There is no default path: without `path` gptr asks
-#' `Create .gptr/ in <project>? [y/N]` when you can answer, and signals an error otherwise.
+#' whether to create `.gptr/` in the project when you can answer, and signals an error otherwise.
 #' Creating the workspace is consent to write there; it is not trust: gptr then asks separately
 #' whether to trust the project, unless it is trusted already (see [gptr_trust()]). In a package
 #' source it offers the `^\.gptr$` line for `.Rbuildignore` and never writes it silently.
@@ -1674,7 +1705,9 @@ gptr_init = function(path, instructions = TRUE, gitignore = TRUE) {
 #' project itself, moving the working directory out of the project, `rm(list = ls())`,
 #' `options(gptr.*)` and sending a secret over the network (see Secrets below); `plan` changes
 #' nothing, though a call it reads as read-only can still use the network or start a process:
-#' `gptr_models(refresh = TRUE)` downloads the model catalog, and `gptr_providers()` with
+#' `gptr_models(refresh = TRUE)` downloads the model catalog or, with `provider =`, asks that
+#' provider for its models with its credential (starting the `claude` or `codex` tool for those),
+#' and `gptr_providers()` with
 #' `check = TRUE` or `check_login = TRUE` contacts the providers or starts the `claude` and
 #' `codex` status commands. In every mode
 #' `r` code that calls `q()`, `readline()` or another function that would end, pause or hang your R
@@ -1893,7 +1926,9 @@ gptr_init = function(path, instructions = TRUE, gitignore = TRUE) {
 #'   `.gptr/checkpoints/` (pre-images of objects and files) and the data snapshots of artifacts
 #'   (`.gptr/artifacts/<id>/v<n>/data/`) are excluded from git by default. The checkpoints never
 #'   hold a copy of a protected file or one that configures R or gptr (`.env`, `.Renviron`, keys
-#'   under `.ssh/`).
+#'   under `.ssh/`). Object images, kept by reference in memory or spilled to the checkpoints as
+#'   files, hold workspace objects' values with nothing redacted ([gptr_rewind()] says which are
+#'   kept).
 #' - `.gptr/plans/` (plans proposed in `plan` mode) and the `app.R` of each artifact are
 #'   committed by default; they can quote data values the model saw.
 #' - Documents you record into keep the model's code and up to `gptr.doc_output_lines` lines of
@@ -1977,11 +2012,15 @@ NULL
 #' while its local-only inference is on (the default; see `providers` in [gptr_config()]).
 #'
 #' @section Other network use:
-#' gptr contacts nothing else on its own. The model catalog is refreshed only by
-#' `gptr_models(refresh = TRUE)`, reachability checks run only with
-#' `gptr_providers(check = TRUE)`, and MCP servers, sub-agents and command-line tools are
-#' contacted only when a session uses them. The `claude` and `codex` command-line routes send
-#' the conversation through those vendors' tools under their own terms.
+#' After the acknowledgment above, gptr asks a provider for its model list on
+#' `gptr_models(provider = , refresh = TRUE)`, and before the first request to a provider with a
+#' native model-list API (at most once per five minutes in an R process). The listing carries only
+#' that provider's credential, never a prompt or session context; for the `claude` and `codex`
+#' tools only the explicit refresh lists models, by starting the tool without a prompt. The
+#' models.dev catalog is refreshed only by `gptr_models(refresh = TRUE)`, reachability checks run
+#' only with `gptr_providers(check = TRUE)`, and MCP servers, sub-agents and command-line tools
+#' are otherwise contacted only when a session uses them. The `claude` and `codex` command-line
+#' routes send the conversation through those vendors' tools under their own terms.
 #'
 #' @seealso [gptr_security], [gptr_options], [gptr_providers()], [gptr_config()].
 #' @name gptr_egress

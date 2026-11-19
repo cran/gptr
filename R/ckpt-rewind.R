@@ -40,13 +40,23 @@ ckpt_pure_read = function(call) {
     !length(unlist(ckpt_predict(code)))
 }
 
+#' Can a call write no file: R code whose classified effects are only reads and object writes
+#' (`x = 1`, `lm()`; an unlisted function, a session change or a file write is not)? (D-312)
+#' @noRd
+ckpt_file_free = function(call) {
+  rlang::is_string(call$input$code) && !is.null(call$risk) &&
+    all(call$risk$categories %in% c("read", "object_write"))
+}
+
 #' Does checkpointer `name` record this call? Not with the setting `checkpoint = "off"`, only
-#' files with `"files"`, nothing in plan mode (G7 4.5), nothing for a pure read
+#' files with `"files"`, nothing in plan mode (G7 4.5), nothing for a pure read, and no files for
+#' a call that can write none
 #' @noRd
 ckpt_enabled = function(name, ctx, call) {
   mode = setting_get("checkpoint", default = "on")
   !identical(mode, "off") && (name == "files" || !identical(mode, "files")) &&
-    !identical(ctx$mode(), "plan") && !ckpt_pure_read(call)
+    !identical(ctx$mode(), "plan") && !ckpt_pure_read(call) &&
+    !(name == "files" && ckpt_file_free(call))
 }
 
 #' Does the session run on a subscription-CLI route whose child edits files itself (a provider
@@ -194,24 +204,35 @@ ckpt_on_tool_result = function(event, ctx) {
   }
 }
 
-#' agent_start and turn_end hooks on a CLI route (IC-65): bring the file tracker up to date
-#' before the child acts, record what it changed after each turn
+#' agent_start, tool_execution_start and turn_end hooks on a CLI route (IC-65): bring the file
+#' tracker up to date before the child acts, note a step it runs outside R (an informational
+#' event, contract 8.5) in auto or yolo, where Codex's sandbox lets it write files (below them it
+#' is read-only), and record what changed after each turn in which such a step or a served call
+#' could write files; R-only and text-only turns are not scanned (D-312, D-353)
 #' @noRd
 ckpt_on_cli = function(st, event, ctx) {
   s = ctx$session
-  if (!ckpt_cli_session(s) || !ckpt_enabled("files", ctx, list())) return(NULL)
+  step = identical(event$type, "tool_execution_start")
+  writes = isTRUE(event$informational) && ctx$mode() %in% c("auto", "yolo")
+  if (step && !writes || !ckpt_cli_session(s) || !ckpt_enabled("files", ctx, list())) {
+    return(NULL)
+  }
   ck = ckpt_ck_of(st, s)
-  if (identical(event$type, "agent_start")) {
-    ckpt_files_sync(ckpt_files_tr(ck))
+  tr = ckpt_files_tr(ck)
+  if (step) {
+    tr$dirty = TRUE
+  } else if (identical(event$type, "agent_start")) {
+    ckpt_files_sync(tr)
   } else {
-    frag = ckpt_files_turn_scan(ck, ckpt_turn(s), force = TRUE)
+    frag = ckpt_files_turn_scan(ck, ckpt_turn(s), force = isTRUE(tr$dirty))
     if (!is.null(frag)) ckpt_append_scan(s, frag)
   }
   NULL
 }
 
-#' agent_end hook: the memory budget, the per-turn scan (once walks are slow, and always on a CLI
-#' route: an aborted run has no `turn_end`) and one blob collection per session
+#' agent_end hook: the memory budget, the end scan (of a request whose calls stopped scanning,
+#' D-360, and on a CLI route after a turn that could write files: an aborted run has no
+#' `turn_end`) and one blob collection per session
 #' @noRd
 ckpt_on_agent_end = function(st, ctx) {
   s = ctx$session
@@ -220,7 +241,8 @@ ckpt_on_agent_end = function(st, ctx) {
   turn = ckpt_turn(s)
   ckpt_objects_budget(ck, turn, session_home(s))
   if (ckpt_enabled("files", ctx, list())) {
-    frag = ckpt_files_turn_scan(ck, turn, force = ckpt_cli_session(s))
+    frag = ckpt_files_turn_scan(ck, turn,
+                                force = ckpt_cli_session(s) && isTRUE(ckpt_files_tr(ck)$dirty))
     if (!is.null(frag)) ckpt_append_scan(s, frag)
   }
   if (is.null(ck$gc_done)) {
@@ -273,7 +295,7 @@ builtin_checkpoints = function(gptr) {
   st$sessions = st$sessions %||% new.env(parent = emptyenv())
   for (nm in c("objects", "files", "state")) gptr$register(ckpt_spec(st, nm))
   gptr$on("tool_result", ckpt_on_tool_result)
-  for (ev in c("agent_start", "turn_end")) {
+  for (ev in c("agent_start", "tool_execution_start", "turn_end")) {
     gptr$on(ev, function(event, ctx) ckpt_on_cli(st, event, ctx))
   }
   gptr$on("agent_end", function(event, ctx) ckpt_on_agent_end(st, ctx))
@@ -571,18 +593,24 @@ ckpt_ext_state = function(s = NULL) {
 #'
 #' Restores are 3-way: an object or file that changed after the turn (by you or another session)
 #' is kept and reported, unless `force = TRUE`. Reference objects (environments, R6, external
-#' pointers), objects over the undo budget, environment variables, loaded namespaces, the
-#' random-number state and effects outside R (network, databases, processes) are not restored.
+#' pointers), objects too large for the undo limits (see Objects below), environment variables,
+#' loaded namespaces, the random-number state and effects outside R (network, databases,
+#' processes) are not restored.
 #' `s$last_rewind$report` lists each object, file and state item once, by its outcome after the
 #' whole rewind; items that were not restored raise the warning `gptr_warning_rewind_partial`.
 #' Protected files and files that configure R or gptr (`.env`, `.Renviron`, `.Rprofile`,
 #' `renv.lock`, keys under `.ssh/`; see [gptr_security]) are never copied to the checkpoint store,
 #' so a turn's edit or deletion of one is not undone. Directories are not tracked: an empty
 #' directory a turn created stays. Files outside the project and `tempdir()` are restored only
-#' after you confirm each path. After a full restore the model is told nothing (the next
-#' request's prefix is byte-identical to the earlier request at the target); after a partial one
-#' the next prompt carries a short `<rewind>` block listing what was not restored. Model code may
-#' rewind another session only when you approve that call.
+#' after you confirm each path. Automatic file scans are bounded by time, entry and capture
+#' limits (see [gptr_options]); a scan that stops early is reported as incomplete coverage of the
+#' calls and turns that could write files (R code that only reads and assigns objects cannot).
+#' The files gptr's tools name (write and edit targets, literal paths in R code) are backed up
+#' before the call; other changes to unvisited files (computed paths in R code, shell commands, a
+#' CLI's own edits) have no automatic backup. After a full restore the model is told nothing (the
+#' next request's prefix is byte-identical to the earlier request at the target); after a partial
+#' one the next prompt carries a short `<rewind>` block listing what was not restored. Model code
+#' may rewind another session only when you approve that call.
 #'
 #' @param s A `gptr_session`.
 #' @param turn Integer. Negative counts back from the last turn (`-1` undoes the last turn); `0`
@@ -600,23 +628,64 @@ ckpt_ext_state = function(s = NULL) {
 #'   skills are `s$last_rewind$skills`.
 #'   `gptr_checkpoints()` returns a `gptr_checkpoints` data frame (it prints at most 20 rows).
 #' @order 1
+#' @section Objects:
+#' Before a call that runs R code, gptr keeps a reference to every object up to
+#' `undo.capture_max` bytes and to every object the code is predicted to change up to
+#' `undo.memory` bytes. Nothing is copied or written to disk then: a kept object costs memory
+#' only when it is edited in place, and the edit then copies what it touches: all of a vector or
+#' matrix, one column of a data frame, one element of a list. A `data.table` the code changes by
+#' reference (`:=`, `set()`) is copied with `data.table::copy()` first. After every call and at
+#' the end of each request the images in memory are held to `undo.memory` bytes: the largest is
+#' spilled to the checkpoint store while it fits `undo.disk`, else the oldest is dropped (a
+#' non-interactive run without a `.gptr/` workspace writes no image). Spilled images are held to
+#' `undo.disk` bytes per session, the oldest dropped first, and images older than `undo.turns`
+#' turns are dropped. An image is counted for what it does not share with the object when it is
+#' kept, and again when another image of the object leaves memory; an edit you make at the
+#' console between requests can make it hold more meanwhile. An object that cannot be undone is
+#' named with the reason (for its size, the limit to raise) when you are asked to approve the
+#' call, and in what the model is told after it.
+#'
+#' The limits are the fields of the setting `undo`:
+#' - `capture_max` (`1e8`): bytes; every object up to this size is kept.
+#' - `memory` (`1e9`): bytes; the largest object kept that the code is predicted to change, and
+#'   the images held in memory per session.
+#' - `disk` (`2e9`): bytes of images spilled to disk per session.
+#' - `turns` (`20`): images older than this many turns are dropped.
+#'
+#' Read them with `gptr_config()$undo`. Change them with
+#' `gptr_config(undo = list(memory = 4e9), .scope = "user")` or, for this R process,
+#' `options(gptr.undo.memory = 4e9)`. A field you leave out comes from the layers below; a
+#' second call at the same scope replaces the first, so name there every field you set.
+#'
+#' A change made after the turn is kept and reported as a conflict when it rebinds or removes the
+#' object, replaces a list element, a column or an attribute, or changes one of the values gptr
+#' samples (at most 64 a vector). An in-place edit of other values (`x[37] = 0` of a million) is
+#' not seen, and an undo or redo overwrites it. Environments, R6 objects and external pointers
+#' inside a restored list, data frame or S4 object are shared, not copied, so they keep their
+#' current state. Images in memory do not outlive the R process; an image spilled to disk is
+#' restored in a later R process only with `force = TRUE`.
+#'
 #' @section Options:
 #' Options of checkpoints and rewind (`?gptr_options` collects every option):
 #'
 #' - `gptr.checkpoint` (`"on"`): `"files"` checkpoints files only, `"off"` nothing (also the
 #'   settings key `checkpoint`).
-#' - `gptr.undo_capture_max` (`1e8`): bytes; objects up to this size are captured by reference.
-#' - `gptr.undo_max_bytes` (`1e9`): bytes of pre-images held in memory per session.
-#' - `gptr.undo_spill_max` (`2e9`): bytes; the largest object image written to disk.
-#' - `gptr.undo_turns` (`20`): object images older than this many turns are dropped.
-#' - `gptr.checkpoint_disk_bytes` (`2e9`): bytes of blobs and spilled images before a notice.
+#' - `gptr.undo.capture_max`, `gptr.undo.memory`, `gptr.undo.disk` and `gptr.undo.turns`: the
+#'   option layer of the setting `undo` (see Objects).
+#' - `gptr.checkpoint_disk_bytes` (`2e9`): bytes of the checkpoint store (file blobs and the
+#'   spilled images of every session) before a notice; it deletes nothing, while `undo.disk`
+#'   holds one session's spilled images.
 #' - `gptr.checkpoint_days` (`30`): unreferenced blobs older than this many days are deleted.
 #' - `gptr.checkpoint_turns` (`100`): file checkpoints older than this many turns are not
 #'   restored.
-#' - `gptr.checkpoint_track_file_max` (`1e6`), `gptr.checkpoint_track_total` (`1e8`): bytes per
-#'   file and in all of the baseline taken at the first mutating call.
+#' - `gptr.checkpoint_track_file_max` (`1e6`): bytes; the largest file the first scan stores.
+#' - `gptr.checkpoint_track_total` (`1e8`): bytes one automatic scan stores in all.
 #' - `gptr.checkpoint_capture_max` (`5e7`): bytes; a larger changed file gets no stored copy.
-#' - `gptr.checkpoint_scan_budget` (`0.25`): seconds; slower walks switch to one scan per turn.
+#' - `gptr.checkpoint_scan_budget` (`0.25`): seconds of project scans per request; past them,
+#'   its calls back up the files they name and one scan at its end records the rest, edits you
+#'   made to the project meanwhile included.
+#' - `gptr.checkpoint_scan_timeout` (`2`): seconds; the longest an automatic scan runs. An
+#'   incomplete scan also spends its request's scan budget.
 #' - `gptr.checkpoint_rng` (`TRUE`): report changes of the random-number state.
 #' - `gptr.checkpoint_close_devices` (`FALSE`): close graphics devices an undone turn opened.
 #' @export
@@ -714,9 +783,11 @@ gptr_rewind = function(s, turn = -1L, to = NULL, restore = c("all", "conversatio
 #' `gptr_checkpoints()` lists one row per turn of the active path (`all = TRUE` adds the turns of
 #' abandoned branches): `turn`; `id`, the last entry of the turn (pass it as `to` to
 #' `gptr_rewind()`); `time`, when the prompt was sent (local time); `prompt` (its first 60
-#' characters); `objects` and `files`, `"changed/restorable"` counts; `held_mb` and `disk_mb`,
-#' megabytes (2^20 bytes) of object pre-images held in memory and on disk; and `branch`
-#' (`"active"` or `"abandoned"`).
+#' characters); `objects` and `files`, `"changed/restorable"` counts (a changed object is
+#' restorable while its image is kept); `held_mb` and `disk_mb`, megabytes (2^20 bytes) of object
+#' images held in memory and on disk (in memory, for an object with more than 12.5 million
+#' strings an estimate, at or above the truth on average; on disk, the files' sizes); and
+#' `branch` (`"active"` or `"abandoned"`).
 #' @param all Also list the turns of abandoned branches.
 #' @rdname gptr_rewind
 #' @order 2
@@ -764,15 +835,26 @@ ckpt_turn_rows = function(tree, path, branch, ck, exclude = character()) {
 }
 
 #' The counts of a turn's checkpoint entries: `"changed/restorable"` objects and files, and the
-#' megabytes of their object images in memory and on disk
+#' megabytes of their object images in memory and on disk. A changed or removed object counts as
+#' restorable while this process holds its image or its image file is in the store directory.
 #' @noRd
 ckpt_turn_counts = function(cps, ck) {
   frags = lapply(cps, function(e) e$data$fragments)
-  count = function(scope) {
-    rows = unlist(lapply(frags, function(f) f[[scope]][[scope]]), recursive = FALSE)
-    paste0(length(rows), "/", sum(vapply(rows, function(r) isTRUE(r$restorable), NA)))
-  }
   index = if (is.null(ck)) ckpt_index_empty() else ck$obj$index
+  dir = if (!is.null(ck)) ck$obj$dir
+  # an undo or a redo moves a value to a new image of the same fragment and name
+  held = function(id, r) {
+    identical(r$status, "created") || any(index$frag == id & index$name == r$name) ||
+      (!is.null(dir) && nzchar(r$image) && file.exists(ckpt_disk_file(dir, r$image)))
+  }
+  count = function(scope) {
+    ok = unlist(lapply(frags, function(f) {
+      vapply(f[[scope]][[scope]], function(r) {
+        isTRUE(r$restorable) && (scope == "files" || held(f$objects$id, r))
+      }, NA)
+    }))
+    paste0(length(ok), "/", sum(ok))
+  }
   img = index[index$frag %in% ckpt_chr(lapply(frags, function(f) f$objects$id)), , drop = FALSE]
   mb = function(where) round(sum(img$bytes[img$where == where], na.rm = TRUE) / 2^20, 3)
   list(objects = count("objects"), files = count("files"), held_mb = mb("memory"),
@@ -801,17 +883,19 @@ ckpt_cmd_run = function(s, turn = -1L, to = NULL, restore = "all", verb = "Rewou
   c(paste0(verb, " (", lr$restore, end), lr$report, if (length(text)) c("Undone prompt:", text))
 }
 
-#' /undo: rewind the last turn; asks first when the preview finds items it cannot restore
+#' /undo: rewind the last turn; when the preview finds items it cannot restore, asks first,
+#' listing at most 10 items: those, then those it leaves as is, then what it would restore
 #' @noRd
 ckpt_cmd_undo = function(args, ctx) {
   s = ctx$session
   if (is.null(s)) return("There is no session to undo.")
   plan = tryCatch(gptr_rewind(s, preview = TRUE), gptr_error = conditionMessage)
   if (is.character(plan)) return(plan)
-  bad = plan[plan$restore %in% FALSE, , drop = FALSE]
-  if (nrow(bad) && ctx$has_ui()) {
+  if (any(plan$restore %in% FALSE) && ctx$has_ui()) {
+    rows = paste0(plan$item, ": ", plan$reason)[order(match(plan$restore, c(FALSE, NA, TRUE)))]
+    if (length(rows) > 10L) rows = c(rows[1:10], paste0("(+ ", length(rows) - 10L, " more)"))
     ans = ctx$ui()$select("Some items cannot be restored. Undo anyway?", c("Undo", "Cancel"),
-                          default = 2L, details = paste0(bad$item, ": ", bad$reason))
+                          default = 2L, details = rows)
     if (!isTRUE(ans == 1L)) return("Undo cancelled.")
   }
   ckpt_cmd_run(s)
