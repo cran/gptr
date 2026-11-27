@@ -371,7 +371,7 @@ executed.</p>
 <span id="cb1-2"><a href="#cb1-2" tabindex="-1"></a>cfg <span class="ot">=</span> <span class="fu">gptr_config</span>()</span>
 <span id="cb1-3"><a href="#cb1-3" tabindex="-1"></a>cfg[<span class="fu">c</span>(<span class="st">&quot;mode&quot;</span>, <span class="st">&quot;context&quot;</span>, <span class="st">&quot;record&quot;</span>, <span class="st">&quot;replay&quot;</span>, <span class="st">&quot;budget&quot;</span>)]</span>
 <span id="cb1-4"><a href="#cb1-4" tabindex="-1"></a><span class="co">#&gt; $mode</span></span>
-<span id="cb1-5"><a href="#cb1-5" tabindex="-1"></a><span class="co">#&gt; [1] &quot;manual&quot;</span></span>
+<span id="cb1-5"><a href="#cb1-5" tabindex="-1"></a><span class="co">#&gt; [1] &quot;auto&quot;</span></span>
 <span id="cb1-6"><a href="#cb1-6" tabindex="-1"></a><span class="co">#&gt;</span></span>
 <span id="cb1-7"><a href="#cb1-7" tabindex="-1"></a><span class="co">#&gt; $context</span></span>
 <span id="cb1-8"><a href="#cb1-8" tabindex="-1"></a><span class="co">#&gt; [1] &quot;summary&quot;</span></span>
@@ -538,8 +538,8 @@ model or opt-in <code>&quot;emulate:&lt;model&gt;&quot;</code> route.</td>
 </tr>
 <tr class="even">
 <td><code>mode</code></td>
-<td><code>&quot;manual&quot;</code>; also <code>&quot;plan&quot;</code>,
-<code>&quot;edits&quot;</code>, <code>&quot;auto&quot;</code>, <code>&quot;yolo&quot;</code>. An
+<td><code>&quot;auto&quot;</code>; also <code>&quot;plan&quot;</code>,
+<code>&quot;manual&quot;</code>, <code>&quot;edits&quot;</code>, <code>&quot;yolo&quot;</code>. An
 untrusted project file can only tighten it; a trusted one sets any mode
 but <code>&quot;yolo&quot;</code>.</td>
 </tr>
@@ -754,6 +754,14 @@ does: <code>&quot;steer&quot;</code> reaches the agent at its next step,
 <code>&quot;follow_up&quot;</code> is the next prompt once the run ends.</td>
 </tr>
 <tr class="odd">
+<td><code>compact_calls</code></td>
+<td><code>TRUE</code>: each tool call is one console row, its first
+non-blank line and <code>(+N more lines)</code>, and what R code prints
+shows at most 5 rows a call; <code>/calls</code> shows recent calls in
+full. <code>FALSE</code> shows every call’s code (at most 20 rows) and
+all its output.</td>
+</tr>
+<tr class="even">
 <td><code>store</code>, <code>evaluator</code></td>
 <td><code>&quot;jsonl&quot;</code> and <code>&quot;r&quot;</code>; extension selection for
 session storage and R evaluation.</td>

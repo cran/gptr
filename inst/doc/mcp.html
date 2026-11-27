@@ -508,12 +508,17 @@ working directory or an environment variable does not.</p>
 </div>
 <div id="serve-your-r-session" class="section level2">
 <h2>Serve your R session</h2>
-<p><code>gptr_mcp_serve(tools, envir, port = NULL, stop = FALSE)</code>
-exposes a subset of <code>r</code>, <code>read</code>, <code>edit</code>
-and <code>write</code> from the current R process. It requires the
-optional packages <code>httpuv</code>, <code>later</code> and
-<code>openssl</code>. Choose the environment whose objects the other
-agent should be able to inspect or change:</p>
+<p><code>gptr_mcp_serve(tools, envir, port = NULL, stop = FALSE, mode = NULL, advertise = FALSE)</code>
+exposes a subset of <code>inspect</code>, <code>r</code>,
+<code>read</code>, <code>edit</code> and <code>write</code> from the
+current R process. It requires the optional packages
+<code>httpuv</code>, <code>later</code> and <code>openssl</code>.
+<code>inspect</code> runs R code only when gptr classifies it as
+read-only (risk level 0, see <code>gptr_risk()</code>) and refuses
+anything else without running it, so a client can run it without asking
+you; <code>r</code> runs what your permission settings allow. Choose the
+environment whose objects the other agent should be able to inspect or
+change:</p>
 <div class="sourceCode" id="cb10"><pre class="sourceCode r"><code class="sourceCode r"><span id="cb10-1"><a href="#cb10-1" tabindex="-1"></a>workspace <span class="ot">=</span> <span class="fu">new.env</span>()</span>
 <span id="cb10-2"><a href="#cb10-2" tabindex="-1"></a>workspace<span class="sc">$</span>measurements <span class="ot">=</span> <span class="fu">data.frame</span>(<span class="at">value =</span> <span class="fu">c</span>(<span class="dv">2</span>, <span class="dv">3</span>, <span class="dv">5</span>))</span>
 <span id="cb10-3"><a href="#cb10-3" tabindex="-1"></a>server <span class="ot">=</span> <span class="fu">gptr_mcp_serve</span>(<span class="at">tools =</span> <span class="fu">c</span>(<span class="st">&quot;r&quot;</span>, <span class="st">&quot;read&quot;</span>), <span class="at">envir =</span> workspace)</span>
@@ -544,11 +549,81 @@ the chat with <code>gptr_last() |&gt; peter()</code>. Get the running
 handle and its client configuration with
 <code>server = gptr_mcp_serve(); server$config</code>. A running server
 retains its original workspace and mode; stop and restart it to change
-them. Direct <code>gptr_mcp_serve()</code> calls use the configured
-default mode, independently of a chat’s explicit mode. Calls use a
-dedicated gptr session, and an action that needs a new approval is
-refused in a background callback. Approve a specific needed action
-interactively through your permission settings before retrying.</p>
+them. Direct <code>gptr_mcp_serve()</code> calls use <code>mode</code>,
+or else the configured default mode, independently of a chat’s explicit
+mode. Calls use a dedicated gptr session, and an action that needs a new
+approval is refused in a background callback. Approve a specific needed
+action interactively through your permission settings before retrying.
+In <code>&quot;manual&quot;</code> mode a client can only read, because everything
+else needs your approval; in <code>&quot;auto&quot;</code> mode, the default, it
+can also create and change objects, while critical actions are still
+refused.</p>
+<div id="let-local-agents-find-the-session" class="section level3">
+<h3>Let local agents find the session</h3>
+<p>A client on the same computer can find a served session without your
+copying its address and token, for example gptr Agent in Claude Code,
+Codex or Biorouter (next section):</p>
+<div class="sourceCode" id="cb11"><pre class="sourceCode r"><code class="sourceCode r"><span id="cb11-1"><a href="#cb11-1" tabindex="-1"></a><span class="fu">gptr_mcp_serve</span>(<span class="at">envir =</span> <span class="fu">globalenv</span>(), <span class="at">mode =</span> <span class="st">&quot;auto&quot;</span>, <span class="at">advertise =</span> <span class="cn">TRUE</span>)</span></code></pre></div>
+<p><code>advertise = TRUE</code>, or a label such as
+<code>advertise = &quot;cohort study&quot;</code>, writes a discovery record,
+<code>serve-&lt;pid&gt;.json</code> in
+<code>file.path(tools::R_user_dir(&quot;gptr&quot;, &quot;cache&quot;), &quot;mcp-serve&quot;)</code>.
+It holds the address and the token, R’s process id, the working folder,
+the label (by default the folder’s name), the mode and the served tools.
+On Unix only you can read it (mode 0600 in a folder of mode 0700); on
+Windows your user profile’s permissions protect it. gptr removes it when
+the server stops, when gptr is unloaded or R exits, and removes the
+records of R processes that are gone when it next loads. Treat it as a
+credential: any program running as you can read it while the server
+runs, and gptr’s permission gate treats reading it as reading a secret.
+Its path always ends in
+<code>R/gptr/mcp-serve/serve-&lt;pid&gt;.json</code>, so a tool that
+keeps credential files away from agents can match it.</p>
+</div>
+<div id="work-from-claude-code-codex-or-biorouter" class="section level3">
+<h3>Work from Claude Code, Codex or Biorouter</h3>
+<p>gptr Agent connects an agent outside R to an advertised session. It
+lives in the <code>gptragent/</code> folder of gptr’s repository, ships
+with each gptr release and runs with <a href="https://docs.astral.sh/uv/">uv</a>, which supplies Python when
+your computer has none. Install it once in the agent you use:</p>
+<div class="sourceCode" id="cb12"><pre class="sourceCode bash"><code class="sourceCode bash"><span id="cb12-1"><a href="#cb12-1" tabindex="-1"></a><span class="co"># Claude Code</span></span>
+<span id="cb12-2"><a href="#cb12-2" tabindex="-1"></a><span class="ex">claude</span> plugin marketplace add Broccolito/gptr</span>
+<span id="cb12-3"><a href="#cb12-3" tabindex="-1"></a><span class="ex">claude</span> plugin install gptr@gptr</span>
+<span id="cb12-4"><a href="#cb12-4" tabindex="-1"></a><span class="co"># Codex (start a new thread afterwards)</span></span>
+<span id="cb12-5"><a href="#cb12-5" tabindex="-1"></a><span class="ex">codex</span> plugin marketplace add Broccolito/gptr</span>
+<span id="cb12-6"><a href="#cb12-6" tabindex="-1"></a><span class="ex">codex</span> plugin add gptr@gptr</span></code></pre></div>
+<p>In Biorouter, install gptr Agent from the BAAM marketplace, or
+<code>gptragent.brxt</code> from gptr’s GitHub releases with
+<code>biorouter extension install gptragent.brxt</code>. Biorouter
+updates it with each gptr release.</p>
+<p>Then serve the session as above and ask the agent about your objects.
+It gets three tools: <code>sessions</code> lists the advertised sessions
+and attaches to one (it asks which when there are several),
+<code>inspect</code> runs code gptr classifies as read-only, and
+<code>r</code> runs other code through your permission settings in the
+server’s mode, returning plots as images. A bundled skill tells the
+model to look first, never reload data and change objects in place. With
+gptr 1.0 or 1.1, which cannot advertise, the <code>sessions</code> tool
+prints the line that loads gptr Agent’s <code>attach.R</code>
+helper.</p>
+<p>The agent’s calls are recorded as Peter’s are. Each <code>r</code>
+call that ran (of one that stopped part-way, the expressions that ran)
+is kept on the server’s session, <code>gptr_last()</code>, so
+<code>gptr_last() |&gt; peter()</code> continues after it. While
+<code>gptr_doc()</code> binds a document, the call is also written into
+it as a direct R line; an <code>inspect</code> call is left out unless
+it changed objects, and nothing is written in plan mode or for a refused
+call. <code>gptr_export()</code> then gives a plain script of the
+agent’s work:</p>
+<div class="sourceCode" id="cb13"><pre class="sourceCode r"><code class="sourceCode r"><span id="cb13-1"><a href="#cb13-1" tabindex="-1"></a><span class="fu">gptr_doc</span>(<span class="st">&quot;agent.R&quot;</span>)</span>
+<span id="cb13-2"><a href="#cb13-2" tabindex="-1"></a><span class="fu">gptr_mcp_serve</span>(<span class="at">envir =</span> <span class="fu">globalenv</span>(), <span class="at">mode =</span> <span class="st">&quot;auto&quot;</span>, <span class="at">advertise =</span> <span class="st">&quot;cohort study&quot;</span>)</span>
+<span id="cb13-3"><a href="#cb13-3" tabindex="-1"></a><span class="co"># ... the agent works in the session ...</span></span>
+<span id="cb13-4"><a href="#cb13-4" tabindex="-1"></a><span class="fu">gptr_mcp_serve</span>(<span class="at">stop =</span> <span class="cn">TRUE</span>)</span>
+<span id="cb13-5"><a href="#cb13-5" tabindex="-1"></a><span class="fu">gptr_export</span>(<span class="st">&quot;agent.R&quot;</span>, <span class="st">&quot;analysis.R&quot;</span>)</span></code></pre></div>
+<p>A call waits while R runs other code and gives up after 280 seconds
+at most (Biorouter allows 300); stopping the agent does not stop R code,
+so press Esc or Ctrl-C in R. The agent reaches sessions on the same
+computer only.</p>
 <p>Child-process waits cooperate with the reactor. Inside an R tool,
 they still run neither HTTP callbacks nor sibling R tools. If a child
 needs this same R session’s MCP server, start it with
@@ -563,6 +638,7 @@ boundary. The server exposes tools, not an MCP resource or prompt
 catalog. Stop it with <code>server$stop()</code> or
 <code>gptr_mcp_serve(stop = TRUE)</code> when finished. For interactive
 approvals and recorded R work, see <a href="interactive-console.html">Interactive console</a> and <a href="script-as-history.html">Record, replay and export</a>.</p>
+</div>
 </div>
 
 

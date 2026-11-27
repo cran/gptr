@@ -389,14 +389,16 @@ precedence and settings locations.</p>
 <span id="cb1-2"><a href="#cb1-2" tabindex="-1"></a>session <span class="ot">=</span> <span class="fu">peter</span>()</span>
 <span id="cb1-3"><a href="#cb1-3" tabindex="-1"></a><span class="co"># At peter&gt;, enter: Plot mpg against wt in mtcars.</span></span>
 <span id="cb1-4"><a href="#cb1-4" tabindex="-1"></a><span class="co"># Then enter: /exit</span></span></code></pre></div>
-<p>The default prompt is <code>peter&gt;</code>; other permission modes
-appear as <code>peter[plan]&gt;</code>, <code>peter[edits]&gt;</code> or
-<code>peter[auto]&gt;</code>. Enter <code>/exit</code> to return the
-session invisibly to <code>session</code>. Objects created by the agent
-remain in the environment where the console runs. R tools compute on
-those in-memory objects across turns; you can inspect or reuse them at
-the R prompt without exporting and reloading a dataset. Model context is
-a separate, bounded description of that workspace; see <a href="execution-model.html">Execution model</a> for copying and
+<p>The prompt is <code>peter&gt;</code> in <code>auto</code>, the
+default permission mode; other modes appear as
+<code>peter[manual]&gt;</code>, <code>peter[plan]&gt;</code>,
+<code>peter[edits]&gt;</code> or <code>peter[yolo]&gt;</code>. Enter
+<code>/exit</code> to return the session invisibly to
+<code>session</code>. Objects created by the agent remain in the
+environment where the console runs. R tools compute on those in-memory
+objects across turns; you can inspect or reuse them at the R prompt
+without exporting and reloading a dataset. Model context is a separate,
+bounded description of that workspace; see <a href="execution-model.html">Execution model</a> for copying and
 storage.</p>
 <p>For CLI routes, <code>selected</code> names the model argument sent
 to the CLI. A model name supplied by the CLI is labeled
@@ -576,88 +578,93 @@ plan.</td>
 <td>List direct tools and <code>peter$</code> members.</td>
 </tr>
 <tr class="odd">
+<td><code>/calls [n]</code></td>
+<td>Show this session’s last <code>n</code> tool calls whole (default
+1).</td>
+</tr>
+<tr class="even">
 <td><code>/env [text]</code></td>
 <td>Describe workspace objects whose names contain the text.</td>
 </tr>
-<tr class="even">
+<tr class="odd">
 <td><code>/compact [focus]</code></td>
 <td>Compact the conversation now, optionally emphasizing a topic; may
 make a model request.</td>
 </tr>
-<tr class="odd">
+<tr class="even">
 <td><code>/cost</code></td>
 <td>Show this session’s tokens and cost.</td>
 </tr>
-<tr class="even">
+<tr class="odd">
 <td><code>/context</code></td>
 <td>Show the token ledger of the last request.</td>
 </tr>
-<tr class="odd">
+<tr class="even">
 <td><code>/status</code></td>
 <td>Show session, model, mode, document and queued messages.</td>
 </tr>
-<tr class="even">
+<tr class="odd">
 <td><code>/clear</code></td>
 <td>Start a new conversation while retaining workspace objects, model
 and mode.</td>
 </tr>
-<tr class="odd">
+<tr class="even">
 <td><code>/resume [id]</code></td>
 <td>List stored sessions or continue the selected session in this
 console.</td>
 </tr>
-<tr class="even">
+<tr class="odd">
 <td><code>/fork</code></td>
 <td>Continue on a new session with an overlay workspace.</td>
 </tr>
-<tr class="odd">
+<tr class="even">
 <td><code>/doc [path]</code></td>
 <td>Show the recording document or bind one; binding authorizes writes
 to it.</td>
 </tr>
-<tr class="even">
+<tr class="odd">
 <td><code>/skills</code></td>
 <td>List discoverable skills.</td>
 </tr>
-<tr class="odd">
+<tr class="even">
 <td><code>/skill:&lt;name&gt; [request]</code></td>
 <td>Preload a skill and send the request; without a request, ask the
 agent to use that skill.</td>
 </tr>
-<tr class="even">
+<tr class="odd">
 <td><code>/mcp [serve]</code></td>
 <td>List MCP servers, or start/reuse the server and return to R’s
 prompt.</td>
 </tr>
-<tr class="odd">
+<tr class="even">
 <td><code>/permissions</code></td>
 <td>Show the permission rules.</td>
 </tr>
-<tr class="even">
+<tr class="odd">
 <td><code>/permissions allow|ask|deny|remove &lt;rule&gt;</code></td>
 <td>Change a rule for this R process, for example
 <code>/permissions allow r(fn:saveRDS)</code>.</td>
 </tr>
-<tr class="odd">
+<tr class="even">
 <td><code>/retry</code></td>
 <td>Undo the last turn and send its recovered prompt again, with the
 <code>!</code> notes it was sent with when it is the latest message
 sent; may make a model request.</td>
 </tr>
-<tr class="even">
+<tr class="odd">
 <td><code>/undo</code></td>
 <td>Undo the last turn’s restorable objects, files and
 conversation.</td>
 </tr>
-<tr class="odd">
+<tr class="even">
 <td><code>/redo</code></td>
 <td>Redo what the last rewind undid.</td>
 </tr>
-<tr class="even">
+<tr class="odd">
 <td><code>/rewind [k]</code></td>
 <td>Offer a rewind menu, or retain turns 1 through <code>k</code>.</td>
 </tr>
-<tr class="odd">
+<tr class="even">
 <td><code>/checkpoints [all]</code></td>
 <td>List current checkpoints, or all branches when <code>all</code> is
 given.</td>
@@ -669,13 +676,35 @@ captured or restored. External side effects are not generally
 reversible. See <code>?gptr_rewind</code> and
 <code>?gptr_security</code> before relying on restoration.</p>
 </div>
+<div id="follow-the-tool-calls" class="section level2">
+<h2>Follow the tool calls</h2>
+<p>Each tool call Peter makes takes one row: the tool’s name, the first
+non-blank line of its code (a comment counts) and how many non-blank
+lines follow: an <code>r</code> call of 30 non-blank lines reads
+<code>library(stats)  (+29 more lines)</code> after its name. Under it
+is what changed: the objects created, changed or removed
+(<code>+ fit, s</code>), an edit as one row with the lines it added and
+removed, a written file’s size, or an error’s message in up to six
+wrapped rows. What R code prints shows at most 5 rows a call, then
+<code>(+N more lines)</code>; what the model receives is unchanged.
+<code>/calls</code> prints this session’s last tool call whole, all its
+code and what an edit or a write changes, and <code>/calls 3</code> the
+last three, including the calls a CLI route makes to gptr’s tools; a
+sub-agent’s calls and the steps a CLI route runs itself, such as Codex’s
+shell, are not among them. An approval always shows the code it asks
+about. To see every call’s code as it runs (at most 20 rows) and all of
+its output, turn the setting off:</p>
+<div class="sourceCode" id="cb7"><pre class="sourceCode r"><code class="sourceCode r"><span id="cb7-1"><a href="#cb7-1" tabindex="-1"></a><span class="fu">gptr_config</span>(<span class="at">compact_calls =</span> <span class="cn">FALSE</span>, <span class="at">.scope =</span> <span class="st">&quot;user&quot;</span>)</span></code></pre></div>
+</div>
 <div id="approve-changes" class="section level2">
 <h2>Approve changes</h2>
-<p>In <code>manual</code>, known read-only actions run directly and
-changes ask for approval under the call they gate, unless a permission
-rule applies (an allow rule never approves a critical action); you type
-the answer on the row below. The question lists the flagged calls,
-riskiest first (at most five; <code>?</code> shows all), and offers
+<p>In <code>auto</code>, the default, ordinary actions run without
+asking; critical actions and reads of registered secrets ask. In
+<code>manual</code>, known read-only actions run directly and changes
+ask for approval under the call they gate, unless a permission rule
+applies (an allow rule never approves a critical action); you type the
+answer on the row below. The question lists the flagged calls, riskiest
+first (at most five; <code>?</code> shows all), and offers
 <code>y</code> for this action, <code>a</code> for a session rule
 covering them when one can be written (<code>p</code> for the same rule
 in this project), <code>n</code> to deny, and <code>?</code> for
@@ -684,12 +713,10 @@ denies the action and gives the agent your text as its instruction. A
 sub-agent’s question names it (<code>? sub-agent A: allow r?</code>); an
 answer that is none of these is explained, and five such answers refuse
 the action. <code>edits</code> allows project file edits while still
-asking about R changes unless an allow rule applies; <code>auto</code>
-allows ordinary actions while retaining critical and secret guards.
-<code>plan</code> offers read-only tools and R calls known to be
-read-only in a scratch environment, where intermediate bindings can
-change while the user workspace is preserved. Settings and policies are
-described in <a href="configuration.html">Configuration</a> and
+asking about R changes unless an allow rule applies. <code>plan</code>
+offers read-only tools and R calls known to be read-only in a scratch
+environment, where intermediate bindings can change while the user
+workspace is preserved. Settings and policies are described in <a href="configuration.html">Configuration</a> and
 <code>?gptr_security</code>.</p>
 <p>Peter can also ask you up to four questions of its own when a
 decision changes the result. A choice also takes your own words; at a
@@ -852,10 +879,10 @@ on an error, at an interrupt and at <code>q()</code>. If R is killed or
 crashes while Peter works, type <code>reset</code> and press Enter to
 get the terminal back, its echo and its paste mode.</p>
 <p>The equivalent session verbs work from R:</p>
-<div class="sourceCode" id="cb7"><pre class="sourceCode r"><code class="sourceCode r"><span id="cb7-1"><a href="#cb7-1" tabindex="-1"></a><span class="fu">gptr_steer</span>(session, <span class="st">&quot;Use the existing fit instead of fitting again.&quot;</span>)</span>
-<span id="cb7-2"><a href="#cb7-2" tabindex="-1"></a><span class="fu">gptr_steer</span>(session, <span class="st">&quot;Summarize the diagnostics at the end.&quot;</span>, <span class="at">as =</span> <span class="st">&quot;follow_up&quot;</span>)</span>
-<span id="cb7-3"><a href="#cb7-3" tabindex="-1"></a><span class="fu">gptr_wait</span>(session)</span>
-<span id="cb7-4"><a href="#cb7-4" tabindex="-1"></a><span class="fu">gptr_cancel</span>(session)</span></code></pre></div>
+<div class="sourceCode" id="cb8"><pre class="sourceCode r"><code class="sourceCode r"><span id="cb8-1"><a href="#cb8-1" tabindex="-1"></a><span class="fu">gptr_steer</span>(session, <span class="st">&quot;Use the existing fit instead of fitting again.&quot;</span>)</span>
+<span id="cb8-2"><a href="#cb8-2" tabindex="-1"></a><span class="fu">gptr_steer</span>(session, <span class="st">&quot;Summarize the diagnostics at the end.&quot;</span>, <span class="at">as =</span> <span class="st">&quot;follow_up&quot;</span>)</span>
+<span id="cb8-3"><a href="#cb8-3" tabindex="-1"></a><span class="fu">gptr_wait</span>(session)</span>
+<span id="cb8-4"><a href="#cb8-4" tabindex="-1"></a><span class="fu">gptr_cancel</span>(session)</span></code></pre></div>
 <p>For persistent conversation storage, initialize a project with
 <code>gptr_init(path)</code> and review its trust decision.
 <code>gptr_sessions()</code> lists stored sessions, and

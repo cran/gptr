@@ -406,11 +406,11 @@ replies. It does not infer code from the prompt.</p>
 <p>Prompts are always quoted strings. Identifiers such as the mode can
 be bare names, the way <code>library(gptr)</code> needs no quotes:
 <code>mode = auto</code> and <code>mode = &quot;auto&quot;</code> are the same.
-The <code>auto</code> mode lets ordinary agent actions run without
-asking, while retaining the critical and secret guards. This guide needs
-it because nobody is there to answer. At the console the default mode,
-<code>manual</code>, asks before changes unless a permission rule
-already allows them.</p>
+The <code>auto</code> mode, the default, lets ordinary agent actions run
+without asking, while retaining the critical and secret guards; naming
+it keeps this guide’s examples independent of the mode you configured.
+<code>manual</code> asks before changes unless a permission rule already
+allows them.</p>
 <p><code>session$text</code> is the final answer, and
 <code>session$value</code> is the value the tool selected with
 <code>gptr_return()</code>. The object the agent created is in
@@ -424,7 +424,7 @@ already allows them.</p>
 fit is needed:</p>
 <div class="sourceCode" id="cb4"><pre class="sourceCode r"><code class="sourceCode r"><span id="cb4-1"><a href="#cb4-1" tabindex="-1"></a>session <span class="sc">|&gt;</span> <span class="fu">peter</span>(<span class="st">&quot;Reuse fit to predict mpg and return the first six predictions.&quot;</span>)</span>
 <span id="cb4-2"><a href="#cb4-2" tabindex="-1"></a><span class="co">#&gt; The first six predictions are ready.</span></span>
-<span id="cb4-3"><a href="#cb4-3" tabindex="-1"></a><span class="co">#&gt; idle . fake/fake-1 . 2 turns . 7.0k tokens . $0.0000 . s959ce95567</span></span>
+<span id="cb4-3"><a href="#cb4-3" tabindex="-1"></a><span class="co">#&gt; idle . fake/fake-1 . 2 turns . 7.1k tokens . $0.0000 . s4d10d57fba</span></span>
 <span id="cb4-4"><a href="#cb4-4" tabindex="-1"></a>session<span class="sc">$</span>value</span>
 <span id="cb4-5"><a href="#cb4-5" tabindex="-1"></a><span class="co">#&gt;         Mazda RX4     Mazda RX4 Wag        Datsun 710    Hornet 4 Drive</span></span>
 <span id="cb4-6"><a href="#cb4-6" tabindex="-1"></a><span class="co">#&gt;          23.28261          21.91977          24.88595          20.10265</span></span>
@@ -443,7 +443,7 @@ conversation, the model, the status and the token usage:</p>
 <span id="cb5-4"><a href="#cb5-4" tabindex="-1"></a><span class="co">#&gt; [1] 2</span></span>
 <span id="cb5-5"><a href="#cb5-5" tabindex="-1"></a><span class="fu">gptr_usage</span>(session, <span class="at">by =</span> <span class="st">&quot;model&quot;</span>)</span>
 <span id="cb5-6"><a href="#cb5-6" tabindex="-1"></a><span class="co">#&gt;   group        requests  input  output  cache_read  cache_write  cost</span></span>
-<span id="cb5-7"><a href="#cb5-7" tabindex="-1"></a><span class="co">#&gt; 1 fake/fake-1  4         6953   51      0           0            0</span></span>
+<span id="cb5-7"><a href="#cb5-7" tabindex="-1"></a><span class="co">#&gt; 1 fake/fake-1  4         7037   51      0           0            0</span></span>
 <span id="cb5-8"><a href="#cb5-8" tabindex="-1"></a><span class="co">#&gt;</span></span>
 <span id="cb5-9"><a href="#cb5-9" tabindex="-1"></a><span class="co">#&gt; # 1 row</span></span>
 <span id="cb5-10"><a href="#cb5-10" tabindex="-1"></a><span class="co">#&gt; 4 requests, 7.0k tokens in, $0.0000</span></span></code></pre></div>
@@ -468,7 +468,7 @@ allocate copies when it modifies objects or computes new results.</p>
 <span id="cb6-11"><a href="#cb6-11" tabindex="-1"></a>  <span class="at">model =</span> fake2, <span class="at">envir =</span> work, <span class="at">mode =</span> auto)</span>
 <span id="cb6-12"><a href="#cb6-12" tabindex="-1"></a>session <span class="sc">|&gt;</span> <span class="fu">peter</span>(<span class="st">&quot;Which group is the most economical?&quot;</span>)</span>
 <span id="cb6-13"><a href="#cb6-13" tabindex="-1"></a><span class="co">#&gt; Four-cylinder cars are the most economical, at about 26.7 miles per gallon.</span></span>
-<span id="cb6-14"><a href="#cb6-14" tabindex="-1"></a><span class="co">#&gt; idle . fake/fake-1 . 2 turns . 5.2k tokens . $0.0000 . sf4f13d04b3</span></span>
+<span id="cb6-14"><a href="#cb6-14" tabindex="-1"></a><span class="co">#&gt; idle . fake/fake-1 . 2 turns . 5.3k tokens . $0.0000 . sadec20b44a</span></span>
 <span id="cb6-15"><a href="#cb6-15" tabindex="-1"></a>session<span class="sc">$</span>turns</span>
 <span id="cb6-16"><a href="#cb6-16" tabindex="-1"></a><span class="co">#&gt; [1] 2</span></span>
 <span id="cb6-17"><a href="#cb6-17" tabindex="-1"></a>session<span class="sc">$</span>text</span>
@@ -479,7 +479,7 @@ parent environment and keeps ordinary assignments local:</p>
 <div class="sourceCode" id="cb7"><pre class="sourceCode r"><code class="sourceCode r"><span id="cb7-1"><a href="#cb7-1" tabindex="-1"></a>branch <span class="ot">=</span> <span class="fu">gptr_fork</span>(session)</span>
 <span id="cb7-2"><a href="#cb7-2" tabindex="-1"></a>branch <span class="sc">|&gt;</span> <span class="fu">peter</span>(<span class="st">&quot;Answer in one word.&quot;</span>)</span>
 <span id="cb7-3"><a href="#cb7-3" tabindex="-1"></a><span class="co">#&gt; Four.</span></span>
-<span id="cb7-4"><a href="#cb7-4" tabindex="-1"></a><span class="co">#&gt; idle . fake/fake-1 . 3 turns . 1.8k tokens . $0.0000 . s63a6d8d723</span></span>
+<span id="cb7-4"><a href="#cb7-4" tabindex="-1"></a><span class="co">#&gt; idle . fake/fake-1 . 3 turns . 1.8k tokens . $0.0000 . s08f8c9e4f7</span></span>
 <span id="cb7-5"><a href="#cb7-5" tabindex="-1"></a><span class="fu">c</span>(<span class="at">original =</span> session<span class="sc">$</span>turns, <span class="at">branch =</span> branch<span class="sc">$</span>turns)</span>
 <span id="cb7-6"><a href="#cb7-6" tabindex="-1"></a><span class="co">#&gt; original   branch</span></span>
 <span id="cb7-7"><a href="#cb7-7" tabindex="-1"></a><span class="co">#&gt;        2        3</span></span></code></pre></div>

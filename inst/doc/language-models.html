@@ -391,9 +391,9 @@ catalog. The <code>availability</code> and <code>checked_at</code>
 columns describe the last provider listing; advertisement does not
 verify inference or billing access. A failed refresh keeps prior models.
 Providers with a native model-list API are also inventoried before real
-use, with a short process cache; CLI catalogs are listed only on
-refresh, and native Ollama preparation continues to verify the selected
-installed model. See <code>?gptr_models</code> for limits.</p>
+use, with a short process cache; the CLI routes ask their CLI (below),
+and native Ollama preparation continues to verify the selected installed
+model. See <code>?gptr_models</code> for limits.</p>
 <p><code>gptr_providers(check_login = TRUE)</code> adds CLI-reported
 <code>signed in</code>, <code>not signed in</code> or
 <code>unknown</code> states by running supported local status commands.
@@ -408,19 +408,36 @@ establish subscription billing.</p>
 <span id="cb1-4"><a href="#cb1-4" tabindex="-1"></a><span class="fu">gptr_providers</span>(<span class="at">check =</span> <span class="cn">TRUE</span>)</span>
 <span id="cb1-5"><a href="#cb1-5" tabindex="-1"></a><span class="fu">gptr_providers</span>(<span class="at">check_login =</span> <span class="cn">TRUE</span>)</span></code></pre></div>
 <p>Select a canonical <code>&quot;provider/model&quot;</code> reference to make
-the route explicit. Catalog aliases such as <code>sonnet</code> also
-work. For a default, use
+the route explicit. An alias such as <code>sonnet</code>,
+<code>opus</code>, <code>haiku</code>, <code>gpt</code>,
+<code>gemini</code> or <code>flash</code> names the newest model of that
+family in the catalog, and <code>&quot;anthropic&quot;</code>,
+<code>&quot;openai&quot;</code> or <code>&quot;google&quot;</code> alone runs gptr’s
+reviewed default for that provider, the <code>default_model</code> of
+<code>gptr_providers()</code>. For a default, use
 <code>gptr_config(model = ..., .scope = &quot;user&quot;)</code>; pass
 <code>model = ...</code> to override it for one call. <a href="configuration.html">Configuration</a> explains scope and
 precedence.</p>
+<p>Any model id can be written in with its provider, as
+<code>&quot;provider/id&quot;</code>. An id the catalog lacks, such as a model
+newer than your gptr, a router’s name or a local server’s tag, is sent
+as written with one notice. gptr then assumes only what a name tells:
+tool calls on a remote route (none on a local server), text input, no
+thinking level, and unknown limits and price. Refresh the provider’s
+listing, or declare the model in provider settings as shown for Azure
+below, to give it its real capabilities. A name alone that is neither a
+catalog id nor an alias is refused with the closest catalog references
+as suggestions; gptr never runs a similar model in its place.</p>
 <p>For a model that reasons, choose its effort with
 <code>.opts = list(thinking = &quot;high&quot;)</code> or with a suffix on the
-reference, such as <code>&quot;openai/gpt-6-sol:high&quot;</code>; either way the
-level stays with the session for later turns. The levels are
+reference, such as <code>&quot;openai/gpt-6.2-sol:high&quot;</code>; either way
+the level stays with the session for later turns. The levels are
 <code>&quot;off&quot;</code>, <code>&quot;minimal&quot;</code>, <code>&quot;low&quot;</code>,
 <code>&quot;medium&quot;</code>, <code>&quot;high&quot;</code>, <code>&quot;xhigh&quot;</code> and
 <code>&quot;max&quot;</code>. A model without the requested level uses the next
-higher one it has, else the next lower, and says so.</p>
+higher one it has, else the next lower, and says so. The levels a model
+takes, and whether gptr sends one as an effort or a token budget, come
+from its catalog data.</p>
 <div id="api-providers" class="section level3">
 <h3>API providers</h3>
 <p>Obtain a key from the provider, then put it in the environment of
@@ -451,12 +468,33 @@ version control.</p>
 <tr class="even">
 <td>OpenAI</td>
 <td><code>OPENAI_API_KEY</code></td>
-<td><code>&quot;openai/gpt-6-sol&quot;</code></td>
+<td><code>&quot;openai/gpt-6.2-sol&quot;</code></td>
 </tr>
 <tr class="odd">
 <td>Google Gemini</td>
 <td><code>GEMINI_API_KEY</code> or <code>GOOGLE_API_KEY</code></td>
-<td><code>&quot;google/gemini-3.8-flash&quot;</code></td>
+<td><code>&quot;google/gemini-4-hydrogen&quot;</code></td>
+</tr>
+<tr class="even">
+<td>xAI</td>
+<td><code>XAI_API_KEY</code></td>
+<td><code>&quot;xai/grok-4.7&quot;</code></td>
+</tr>
+<tr class="odd">
+<td>DeepSeek</td>
+<td><code>DEEPSEEK_API_KEY</code></td>
+<td><code>&quot;deepseek/deepseek-flash&quot;</code></td>
+</tr>
+<tr class="even">
+<td>Mistral</td>
+<td><code>MISTRAL_API_KEY</code></td>
+<td><code>&quot;mistral/mistral-large-latest&quot;</code></td>
+</tr>
+<tr class="odd">
+<td>Groq, Together, Cerebras, Fireworks</td>
+<td><code>GROQ_API_KEY</code>, <code>TOGETHER_API_KEY</code>,
+<code>CEREBRAS_API_KEY</code>, <code>FIREWORKS_API_KEY</code></td>
+<td>A model that <code>gptr_models()</code> lists for the provider</td>
 </tr>
 <tr class="even">
 <td>OpenRouter</td>
@@ -473,7 +511,7 @@ version control.</p>
 </table>
 <div class="sourceCode" id="cb2"><pre class="sourceCode r"><code class="sourceCode r"><span id="cb2-1"><a href="#cb2-1" tabindex="-1"></a><span class="fu">library</span>(gptr)</span>
 <span id="cb2-2"><a href="#cb2-2" tabindex="-1"></a><span class="fu">gptr_env</span>(<span class="st">&quot;~/keys/models.env&quot;</span>)</span>
-<span id="cb2-3"><a href="#cb2-3" tabindex="-1"></a><span class="fu">gptr_config</span>(<span class="at">model =</span> <span class="st">&quot;openai/gpt-6-sol&quot;</span>, <span class="at">.scope =</span> <span class="st">&quot;user&quot;</span>)</span>
+<span id="cb2-3"><a href="#cb2-3" tabindex="-1"></a><span class="fu">gptr_config</span>(<span class="at">model =</span> <span class="st">&quot;openai/gpt-6.2-sol&quot;</span>, <span class="at">.scope =</span> <span class="st">&quot;user&quot;</span>)</span>
 <span id="cb2-4"><a href="#cb2-4" tabindex="-1"></a>session <span class="ot">=</span> <span class="fu">peter</span>(<span class="st">&quot;Explain the relationship between mpg and wt.&quot;</span>, mtcars)</span>
 <span id="cb2-5"><a href="#cb2-5" tabindex="-1"></a>session<span class="sc">$</span>text</span></code></pre></div>
 <p>A reply that falls silent for 90 seconds once it has started ends
@@ -584,15 +622,46 @@ be on <code>PATH</code>, or you can give its path with the
 <code>gptr.cli_path</code> option. Then choose
 <code>model = &quot;claude-cli&quot;</code> (alias <code>claude_code</code>) or
 <code>model = &quot;codex&quot;</code> (alias <code>codex-cli</code>);
-<code>/model</code> in the console accepts the same names.</p>
-<p>Refresh a CLI’s advertised model choices with
-<code>gptr_models(provider = &quot;codex&quot;, refresh = TRUE)</code>; use
-<code>&quot;claude-cli&quot;</code> for Claude Code. CLI inventories may contain
-cached or bundled choices and do not verify account access; see
-<code>?gptr_models</code> for listing limits.</p>
+<code>/model</code> in the console accepts the same names. Either runs
+<code>default</code>, the model your CLI starts with: Claude Code’s
+settings <code>model</code> or Codex’s <code>config.toml</code>
+<code>model</code>. gptr names it in <code>/model</code>,
+<code>/status</code>, the status line and <code>gptr_models()</code>, as
+in <code>claude-cli/default (claude-opus-5-5)</code>; when the CLI
+cannot say, gptr passes no model flag and the CLI chooses.</p>
+<p>gptr asks the installed CLI which models it offers: Claude Code
+through its stream-json control requests, Codex through
+<code>codex app-server</code>, else <code>codex debug models</code>. No
+prompt is sent and no tokens are spent; Claude Code’s probe loads your
+settings, so your SessionStart hooks run. It asks once per R session and
+CLI version, so a CLI update changes the list without a gptr release;
+<code>gptr_models(provider = &quot;codex&quot;, refresh = TRUE)</code> asks now
+(use <code>&quot;claude-cli&quot;</code> for Claude Code), and <code>/model</code>
+on a CLI route lists what the CLI reported. Any other id is passed to
+the CLI as written, with one notice:
+<code>model = &quot;codex/&lt;id&gt;&quot;</code> or
+<code>/model claude-cli/&lt;id&gt;</code>. A listing does not verify
+account access.</p>
 <div class="sourceCode" id="cb7"><pre class="sourceCode r"><code class="sourceCode r"><span id="cb7-1"><a href="#cb7-1" tabindex="-1"></a><span class="fu">options</span>(<span class="at">gptr.cli_path =</span> <span class="fu">list</span>(<span class="at">claude =</span> <span class="st">&quot;/path/to/claude&quot;</span>, <span class="at">codex =</span> <span class="st">&quot;/path/to/codex&quot;</span>))</span>
 <span id="cb7-2"><a href="#cb7-2" tabindex="-1"></a><span class="fu">gptr_providers</span>(<span class="at">check =</span> <span class="cn">TRUE</span>)</span>
-<span id="cb7-3"><a href="#cb7-3" tabindex="-1"></a>session <span class="ot">=</span> <span class="fu">peter</span>(<span class="st">&quot;Inspect the columns of mtcars.&quot;</span>, mtcars, <span class="at">model =</span> <span class="st">&quot;codex&quot;</span>)</span></code></pre></div>
+<span id="cb7-3"><a href="#cb7-3" tabindex="-1"></a><span class="fu">gptr_models</span>(<span class="at">provider =</span> <span class="st">&quot;codex&quot;</span>, <span class="at">refresh =</span> <span class="cn">TRUE</span>)</span>
+<span id="cb7-4"><a href="#cb7-4" tabindex="-1"></a>session <span class="ot">=</span> <span class="fu">peter</span>(<span class="st">&quot;Inspect the columns of mtcars.&quot;</span>, mtcars, <span class="at">model =</span> <span class="st">&quot;codex&quot;</span>)</span></code></pre></div>
+<p>Codex runs keep the model provider of your Codex configuration:
+<code>model_provider</code> with its
+<code>[model_providers.&lt;id&gt;]</code> table,
+<code>openai_base_url</code> and <code>model_catalog_json</code> travel
+with each run, so a Codex set up for Ollama, LM Studio or a router works
+through gptr, with its listed, default and written-in models. Of that
+table, only the settings Codex documents that hold no credential and run
+no command go on the command line, where other users of the computer
+could read them. gptr names what it leaves out, such as
+<code>experimental_bearer_token</code>, <code>http_headers</code>,
+<code>query_params</code> or an <code>auth</code> command; give a key
+through <code>env_key</code> or <code>env_http_headers</code>. A Claude
+Code router set through <code>ANTHROPIC_BASE_URL</code> does not reach
+the <code>claude-cli</code> route, which removes that variable with the
+other API-billing settings; register the router as a provider
+(<code>?gptr_provider</code>) instead.</p>
 <p>These calls run a child process. The built-in <code>claude-cli</code>
 route uses the Claude Code CLI’s signed-in plan/OAuth authentication and
 refuses API-key billing. For API-key use, explicitly choose the direct
@@ -617,8 +686,8 @@ plan with no API key is enough to coach a harness. On a plan it runs at
 most two sessions at once. When a plan limit is reached, it starts
 nothing new and returns your starting harness. See <a href="tailor-and-coach.html">Harnesses and coaching</a>.</p>
 </div>
-<div id="local-ollama-models" class="section level3">
-<h3>Local Ollama models</h3>
+<div id="local-models" class="section level3">
+<h3>Local models</h3>
 <p>Run Ollama separately and install the model you intend to use.
 Discover the installed models, then copy a returned reference into the
 call:</p>
@@ -639,6 +708,14 @@ decision models, require Ollama 0.35.1 or later, and return logical,
 choice or score vectors. Their calls do not run an agent conversation.
 See <a href="system-one.html">Typed decisions</a>. A local model does
 not keep a later cloud call or network tool local.</p>
+<p>The <code>lmstudio</code>, <code>llamacpp</code> and
+<code>vllm</code> routes reach LM Studio, llama.cpp and vLLM at their
+default local addresses.
+<code>gptr_models(provider = &quot;lmstudio&quot;, refresh = TRUE)</code> reads
+what the server reports; LM Studio’s own listing includes tools, vision
+and context. A name the listing lacks, such as
+<code>&quot;lmstudio/my-local-coder&quot;</code>, is written in with text input
+and no tools.</p>
 </div>
 </div>
 <div id="work-with-a-session" class="section level2">
@@ -658,7 +735,7 @@ session:</p>
 <span id="cb10-5"><a href="#cb10-5" tabindex="-1"></a>session <span class="ot">=</span> <span class="fu">peter</span>(<span class="st">&quot;Describe how mpg relates to wt.&quot;</span>, mtcars, <span class="at">model =</span> fake)</span>
 <span id="cb10-6"><a href="#cb10-6" tabindex="-1"></a>session <span class="sc">|&gt;</span> <span class="fu">peter</span>(<span class="st">&quot;Add a caveat.&quot;</span>, <span class="at">model =</span> other)</span>
 <span id="cb10-7"><a href="#cb10-7" tabindex="-1"></a><span class="co">#&gt; An association does not establish causation.</span></span>
-<span id="cb10-8"><a href="#cb10-8" tabindex="-1"></a><span class="co">#&gt; idle . other/other-1 . 2 turns . 3.5k tokens . $0.0000 . s4be77e5848</span></span></code></pre></div>
+<span id="cb10-8"><a href="#cb10-8" tabindex="-1"></a><span class="co">#&gt; idle . other/other-1 . 2 turns . 3.5k tokens . $0.0000 . s93b5f7657c</span></span></code></pre></div>
 </div>
 <div id="put-calls-in-functions-and-scripts" class="section level2">
 <h2>Put calls in functions and scripts</h2>
@@ -691,15 +768,16 @@ Offline function example
 <span id="cb12-16"><a href="#cb12-16" tabindex="-1"></a><span class="co">#&gt; 20.09062  3.21725</span></span></code></pre></div>
 </details>
 <p>In a real script, replace the fake provider with an explicit model
-reference. Use <code>manual</code> when a person can answer permissions;
-for an unattended job, choose appropriate permission rules or an
-explicit mode before running it. <code>auto</code> still retains
-critical and secret guards. A permission question with nobody present
-raises <code>gptr_error_permission</code> and carries the blocked
-session as <code>e$session</code>.</p>
+reference. The default mode, <code>auto</code>, runs ordinary actions
+without asking and retains the critical and secret guards; use
+<code>manual</code> when a person can answer each change, and for an
+unattended job name the mode or the permission rules it needs. A
+permission question with nobody present raises
+<code>gptr_error_permission</code> and carries the blocked session as
+<code>e$session</code>.</p>
 <div class="sourceCode" id="cb13"><pre class="sourceCode r"><code class="sourceCode r"><span id="cb13-1"><a href="#cb13-1" tabindex="-1"></a>session <span class="ot">=</span> <span class="fu">tryCatch</span>(</span>
 <span id="cb13-2"><a href="#cb13-2" tabindex="-1"></a>  <span class="fu">peter</span>(<span class="st">&quot;Fit mpg on wt and return the coefficients.&quot;</span>, mtcars,</span>
-<span id="cb13-3"><a href="#cb13-3" tabindex="-1"></a>        <span class="at">model =</span> <span class="st">&quot;openai/gpt-6-sol&quot;</span>, <span class="at">mode =</span> auto, <span class="at">budget =</span> <span class="fu">list</span>(<span class="at">cost =</span> <span class="dv">1</span>, <span class="at">turns =</span> <span class="dv">10</span>)),</span>
+<span id="cb13-3"><a href="#cb13-3" tabindex="-1"></a>        <span class="at">model =</span> <span class="st">&quot;openai/gpt-6.2-sol&quot;</span>, <span class="at">mode =</span> auto, <span class="at">budget =</span> <span class="fu">list</span>(<span class="at">cost =</span> <span class="dv">1</span>, <span class="at">turns =</span> <span class="dv">10</span>)),</span>
 <span id="cb13-4"><a href="#cb13-4" tabindex="-1"></a>  <span class="at">gptr_error_permission =</span> <span class="cf">function</span>(e) {</span>
 <span id="cb13-5"><a href="#cb13-5" tabindex="-1"></a>    <span class="fu">message</span>(<span class="fu">conditionMessage</span>(e))</span>
 <span id="cb13-6"><a href="#cb13-6" tabindex="-1"></a>    e<span class="sc">$</span>session</span>

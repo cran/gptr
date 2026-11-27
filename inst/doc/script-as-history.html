@@ -527,13 +527,13 @@ turn changed (<code>n = nrow(dat)</code> after the turn cut
 are read with <code>all.names()</code>: a column or formula term named
 like such an object can turn a line off, and a name reached through a
 string, as in <code>get(&quot;fit&quot;)</code>, is not seen.</p>
-<p>Recording also needs the agent’s code to run. In the default
-<code>manual</code> mode, code that changes objects, such as storing
-<code>top</code> above, waits for approval. Nobody can approve under
-<code>Rscript</code>, or in <code>rmarkdown::render()</code> even from
-the console, so the run stops with <code>gptr_error_permission</code>
-and no block is written. For such a run, set auto mode for this R
-session first, pass <code>mode = auto</code> to the call, or add
+<p>Recording also needs the agent’s code to run. In <code>manual</code>
+mode, code that changes objects, such as storing <code>top</code> above,
+waits for approval. Nobody can approve under <code>Rscript</code>, or in
+<code>rmarkdown::render()</code> even from the console, so the run stops
+with <code>gptr_error_permission</code> and no block is written. For
+such a run, keep the default <code>auto</code> mode, pass
+<code>mode = auto</code> to the call, or add
 <code>gptr_permissions()</code> rules. Replaying a fresh block needs no
 approval.</p>
 <div class="sourceCode" id="cb5"><pre class="sourceCode r"><code class="sourceCode r"><span id="cb5-1"><a href="#cb5-1" tabindex="-1"></a><span class="fu">gptr_config</span>(<span class="at">mode =</span> auto, <span class="at">.scope =</span> <span class="st">&quot;session&quot;</span>)</span></code></pre></div>

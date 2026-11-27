@@ -501,17 +501,17 @@ data frame.</p>
 <div id="what-the-session-retains" class="section level2">
 <h2>What the session retains</h2>
 <div class="sourceCode" id="cb4"><pre class="sourceCode r"><code class="sourceCode r"><span id="cb4-1"><a href="#cb4-1" tabindex="-1"></a>session<span class="sc">$</span>id</span>
-<span id="cb4-2"><a href="#cb4-2" tabindex="-1"></a><span class="co">#&gt; [1] &quot;sd50f1e5e3b&quot;</span></span>
+<span id="cb4-2"><a href="#cb4-2" tabindex="-1"></a><span class="co">#&gt; [1] &quot;sda609d10d2&quot;</span></span>
 <span id="cb4-3"><a href="#cb4-3" tabindex="-1"></a>session<span class="sc">$</span>model</span>
 <span id="cb4-4"><a href="#cb4-4" tabindex="-1"></a><span class="co">#&gt; [1] &quot;fake/fake-1&quot;</span></span>
 <span id="cb4-5"><a href="#cb4-5" tabindex="-1"></a>session<span class="sc">$</span>turns</span>
 <span id="cb4-6"><a href="#cb4-6" tabindex="-1"></a><span class="co">#&gt; [1] 1</span></span>
 <span id="cb4-7"><a href="#cb4-7" tabindex="-1"></a><span class="fu">gptr_usage</span>(session)</span>
 <span id="cb4-8"><a href="#cb4-8" tabindex="-1"></a><span class="co">#&gt;   group        requests  input  output  cache_read  cache_write  cost</span></span>
-<span id="cb4-9"><a href="#cb4-9" tabindex="-1"></a><span class="co">#&gt; 1 sd50f1e5e3b  2         3435   20      0           0            0</span></span>
+<span id="cb4-9"><a href="#cb4-9" tabindex="-1"></a><span class="co">#&gt; 1 sda609d10d2  2         3477   20      0           0            0</span></span>
 <span id="cb4-10"><a href="#cb4-10" tabindex="-1"></a><span class="co">#&gt;</span></span>
 <span id="cb4-11"><a href="#cb4-11" tabindex="-1"></a><span class="co">#&gt; # 1 row</span></span>
-<span id="cb4-12"><a href="#cb4-12" tabindex="-1"></a><span class="co">#&gt; 2 requests, 3.4k tokens in, $0.0000</span></span></code></pre></div>
+<span id="cb4-12"><a href="#cb4-12" tabindex="-1"></a><span class="co">#&gt; 2 requests, 3.5k tokens in, $0.0000</span></span></code></pre></div>
 <table>
 <colgroup>
 <col width="50%" />
@@ -567,18 +567,18 @@ message; unknown token counts stay unknown.</p>
 <span id="cb5-2"><a href="#cb5-2" tabindex="-1"></a><span class="co">#&gt;   turn  role         preview                   tools  tokens</span></span>
 <span id="cb5-3"><a href="#cb5-3" tabindex="-1"></a><span class="co">#&gt; 1 1     user         Fit fuel economy agai...         8</span></span>
 <span id="cb5-4"><a href="#cb5-4" tabindex="-1"></a><span class="co">#&gt; 2 1     operator     &lt;gptr_runtime&gt; Curren...         94</span></span>
-<span id="cb5-5"><a href="#cb5-5" tabindex="-1"></a><span class="co">#&gt; 3 1     assistant                              r      1729</span></span>
+<span id="cb5-5"><a href="#cb5-5" tabindex="-1"></a><span class="co">#&gt; 3 1     assistant                              r      1750</span></span>
 <span id="cb5-6"><a href="#cb5-6" tabindex="-1"></a><span class="co">#&gt; 4 1     tool_result  + fit &lt;lm length 12&gt;      r      5</span></span>
-<span id="cb5-7"><a href="#cb5-7" tabindex="-1"></a><span class="co">#&gt; 5 1     assistant    The regression is ready.         1726</span></span>
+<span id="cb5-7"><a href="#cb5-7" tabindex="-1"></a><span class="co">#&gt; 5 1     assistant    The regression is ready.         1747</span></span>
 <span id="cb5-8"><a href="#cb5-8" tabindex="-1"></a><span class="co">#&gt; # 5 recorded messages</span></span>
-<span id="cb5-9"><a href="#cb5-9" tabindex="-1"></a><span class="co">#&gt; idle . fake/fake-1 . 1 turn . 3.5k tokens . $0.0000 . sd50f1e5e3b</span></span>
+<span id="cb5-9"><a href="#cb5-9" tabindex="-1"></a><span class="co">#&gt; idle . fake/fake-1 . 1 turn . 3.5k tokens . $0.0000 . sda609d10d2</span></span>
 <span id="cb5-10"><a href="#cb5-10" tabindex="-1"></a><span class="fu">as.data.frame</span>(session<span class="sc">$</span>history)[, <span class="fu">c</span>(<span class="st">&quot;turn&quot;</span>, <span class="st">&quot;role&quot;</span>, <span class="st">&quot;tools&quot;</span>, <span class="st">&quot;tokens&quot;</span>)]</span>
 <span id="cb5-11"><a href="#cb5-11" tabindex="-1"></a><span class="co">#&gt;   turn        role tools tokens</span></span>
 <span id="cb5-12"><a href="#cb5-12" tabindex="-1"></a><span class="co">#&gt; 1    1        user            8</span></span>
 <span id="cb5-13"><a href="#cb5-13" tabindex="-1"></a><span class="co">#&gt; 2    1    operator           94</span></span>
-<span id="cb5-14"><a href="#cb5-14" tabindex="-1"></a><span class="co">#&gt; 3    1   assistant     r   1729</span></span>
+<span id="cb5-14"><a href="#cb5-14" tabindex="-1"></a><span class="co">#&gt; 3    1   assistant     r   1750</span></span>
 <span id="cb5-15"><a href="#cb5-15" tabindex="-1"></a><span class="co">#&gt; 4    1 tool_result     r      5</span></span>
-<span id="cb5-16"><a href="#cb5-16" tabindex="-1"></a><span class="co">#&gt; 5    1   assistant         1726</span></span></code></pre></div>
+<span id="cb5-16"><a href="#cb5-16" tabindex="-1"></a><span class="co">#&gt; 5    1   assistant         1747</span></span></code></pre></div>
 <p>Without an initialized project workspace, session files use a
 temporary directory. <code>gptr_init()</code> creates
 <code>.gptr/</code> for project storage. Recording an R document is a
@@ -596,11 +596,12 @@ and background work</a> for the limits and for rewinding.</p>
 </div>
 <div id="permissions-and-concurrency" class="section level2">
 <h2>Permissions and concurrency</h2>
-<p><code>manual</code> is the default: actions classified as read-only
-can run, while changes require approval. <code>plan</code> is for
-inspection and proposals; <code>edits</code> allows approved classes of
-project file edits; <code>auto</code> allows ordinary tool work without
-prompting. The plan a <code>plan</code> run proposes goes once, as a
+<p><code>auto</code> is the default: ordinary tool work runs without
+prompting, while critical actions and reads of registered secrets ask.
+<code>manual</code> runs actions classified as read-only and asks before
+changes; <code>plan</code> is for inspection and proposals;
+<code>edits</code> allows approved classes of project file edits. The
+plan a <code>plan</code> run proposes goes once, as a
 <code>&lt;plan&gt;</code> block, to the next top-level
 <code>peter()</code> call from the same environment, within an hour and
 in another mode, whatever that call asks: a script runs the plan with
